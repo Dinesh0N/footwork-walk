@@ -1,0 +1,556 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Procedural biped/quadruped/multi-leg walk cycle generator and demo rigs."""
+
+from __future__ import annotations
+
+import math
+from typing import Optional
+
+import bpy
+from mathutils import Matrix, Vector
+
+from . import compat, rig_analyzer
+
+
+_GAIT_PARAMS = {
+    "BIPED_WALK": {"duty": 0.60, "pitch_amp": 0.14},
+    "HUMAN_STRUT": {"duty": 0.58, "pitch_amp": 0.16},
+    "BIPED_RUN": {"duty": 0.36, "pitch_amp": 0.22},
+    "BIPED_SNEAK": {"duty": 0.72, "pitch_amp": 0.08},
+    "QUAD_WALK": {"duty": 0.72, "pitch_amp": 0.12},
+    "QUAD_TROT": {"duty": 0.46, "pitch_amp": 0.18},
+    "MULTI_ALT": {"duty": 0.58, "pitch_amp": 0.10},
+}
+
+
+def resolve_gait_preset(gait_preset: str, n_feet: int) -> str:
+    """Resolve ``'AUTO'`` into a concrete gait preset based on foot count."""
+    if gait_preset != "AUTO":
+        return gait_preset
+    if n_feet == 4:
+        return "QUAD_WALK"
+    if n_feet == 2:
+        return "BIPED_WALK"
+    return "MULTI_ALT"
+
+
+def compute_foot_phases(
+    arm_obj: bpy.types.Object,
+    foot_pbs: list[bpy.types.PoseBone],
+    fwd_arm: Vector,
+    preset: str,
+) -> list[float]:
+    """Assign normalized ``[0, 1)`` gait phase offsets to sorted ``foot_pbs``."""
+    n = len(foot_pbs)
+    if n == 0:
+        return []
+    if n == 1:
+        return [0.0]
+
+    fwd = Vector((fwd_arm.x, fwd_arm.y, 0.0))
+    if fwd.length_squared < 1e-8:
+        fwd = Vector((0.0, -1.0, 0.0))
+    else:
+        fwd.normalize()
+    right = fwd.cross(Vector((0.0, 0.0, 1.0)))
+
+    # Order indices front-to-back
+    indexed = list(enumerate(foot_pbs))
+    indexed.sort(key=lambda item: -float(item[1].bone.head_local.dot(fwd)))
+
+    phases = [0.0] * n
+
+    if preset in ("QUAD_WALK", "QUAD_TROT") and n == 4:
+        front_pair = sorted(
+            indexed[:2], key=lambda item: float(item[1].bone.head_local.dot(right))
+        )
+        rear_pair = sorted(
+            indexed[2:], key=lambda item: float(item[1].bone.head_local.dot(right))
+        )
+        fl_idx, fr_idx = front_pair[0][0], front_pair[1][0]
+        rl_idx, rr_idx = rear_pair[0][0], rear_pair[1][0]
+        if preset == "QUAD_WALK":
+            # 4-beat lateral sequence horse walk: RL -> FL -> RR -> FR
+            phases[rl_idx] = 0.00
+            phases[fl_idx] = 0.25
+            phases[rr_idx] = 0.50
+            phases[fr_idx] = 0.75
+        else:
+            # 2-beat diagonal trot: (FL + RR) vs (FR + RL)
+            phases[fl_idx] = 0.00
+            phases[rr_idx] = 0.00
+            phases[fr_idx] = 0.50
+            phases[rl_idx] = 0.50
+        return phases
+
+    if preset in ("BIPED_WALK", "HUMAN_STRUT", "BIPED_RUN", "BIPED_SNEAK") and n == 2:
+        pair = sorted(
+            indexed, key=lambda item: float(item[1].bone.head_local.dot(right))
+        )
+        phases[pair[0][0]] = 0.0
+        phases[pair[1][0]] = 0.5
+        return phases
+
+    # Multi-legged alternating wave/tripod gait grouped front-to-back in L/R pairs
+    for rank, (orig_idx, pb) in enumerate(indexed):
+        pair_idx = rank // 2
+        side_slot = 0 if float(pb.bone.head_local.dot(right)) < 0.0 else 1
+        if rank % 2 == 1 and side_slot == (
+            0 if float(indexed[rank - 1][1].bone.head_local.dot(right)) < 0.0 else 1
+        ):
+            side_slot = 1 - side_slot
+        phases[orig_idx] = (0.5 * ((pair_idx + side_slot) % 2)) % 1.0
+    return phases
+
+
+def _eval_foot_cycle_offset(
+    u: float,
+    duty: float,
+    stride: float,
+    step_height: float,
+    pitch_amp: float,
+) -> tuple[float, float, float]:
+    """Evaluate ``(forward_offset, lift_z, pitch_rad)`` at cycle phase ``u in [0, 1)``."""
+    if u < duty:
+        s = u / max(duty, 1e-5)
+        fwd_off = (0.5 - s) * stride
+        lift = 0.0
+        if s < 0.16:
+            pitch = pitch_amp * (1.0 - s / 0.16)
+        elif s > 0.80:
+            pitch = -pitch_amp * ((s - 0.80) / 0.20)
+        else:
+            pitch = 0.0
+        return fwd_off, lift, pitch
+
+    w = (u - duty) / max(1.0 - duty, 1e-5)
+    # C1 Hermite progression from -0.5*stride to +0.5*stride
+    slope_ratio = min(0.6, (1.0 - duty) / max(duty, 0.2))
+    m = -slope_ratio * stride
+    w2 = w * w
+    w3 = w2 * w
+    h00 = 2.0 * w3 - 3.0 * w2 + 1.0
+    h10 = w3 - 2.0 * w2 + w
+    h01 = -2.0 * w3 + 3.0 * w2
+    h11 = w3 - w2
+    fwd_off = h00 * (-0.5 * stride) + h10 * m + h01 * (0.5 * stride) + h11 * m
+
+    lift = step_height * (math.sin(math.pi * w) ** 1.25)
+    # Transition smoothly from toe-off pitch (-pitch_amp) to heel-strike (+pitch_amp)
+    pitch = pitch_amp * (-math.cos(math.pi * w))
+    return fwd_off, lift, pitch
+
+
+def _find_associated_pole(
+    arm_obj: bpy.types.Object,
+    foot_pb: bpy.types.PoseBone,
+) -> Optional[tuple[bpy.types.PoseBone, list[bpy.types.PoseBone]]]:
+    """Return ``(pole_pb, chain_pbs)`` if an IK constraint targets ``foot_pb``."""
+    for pb in arm_obj.pose.bones:
+        for c in pb.constraints:
+            if c.type == "IK" and c.target == arm_obj and c.subtarget == foot_pb.name:
+                if c.pole_target == arm_obj and c.pole_subtarget in arm_obj.pose.bones:
+                    pole_pb = arm_obj.pose.bones[c.pole_subtarget]
+                    chain = [pb]
+                    cur = pb.parent
+                    for _ in range(max(0, (c.chain_count or 2) - 1)):
+                        if cur is not None:
+                            chain.append(cur)
+                            cur = cur.parent
+                    return pole_pb, chain
+    return None
+
+
+def generate_procedural_walk_action(
+    scene: bpy.types.Scene,
+    arm_obj: bpy.types.Object,
+    setup,
+    action_name: Optional[str] = None,
+    assign_as_source: bool = True,
+) -> bpy.types.Action:
+    """Create/overwrite an in-place cyclic walk Slotted Action for ``arm_obj``.
+
+    ``action_name`` overrides the default ``FW_SrcWalk_<rig>`` name (used for gait
+    variants). When ``assign_as_source`` is False, ``setup.source_action`` is left untouched.
+    """
+    if rig_analyzer.is_rigify_human_rig(arm_obj):
+        from . import rigify_human
+
+        return rigify_human.generate_rigify_human_walk_action(
+            scene, arm_obj, setup, action_name=action_name, assign_as_source=assign_as_source
+        )
+
+    root_pb = arm_obj.pose.bones.get(setup.root_bone)
+    if root_pb is None:
+        raise ValueError("Root bone is not assigned or missing from armature.")
+
+    foot_pbs = [
+        arm_obj.pose.bones[slot.bone_name]
+        for slot in setup.foot_bones
+        if slot.bone_name in arm_obj.pose.bones
+    ]
+    if not foot_pbs:
+        raise ValueError("No valid foot bones assigned.")
+
+    fwd_arm = rig_analyzer.detect_forward_axis_armature(
+        arm_obj, root_pb, foot_pbs, setup.forward_axis
+    )
+    arm_world = arm_obj.matrix_world.copy()
+    fwd_world = (arm_world.to_3x3() @ fwd_arm)
+    fwd_world.z = 0.0
+    if fwd_world.length_squared < 1e-8:
+        fwd_world = Vector((0.0, -1.0, 0.0))
+    else:
+        fwd_world.normalize()
+    up_world = Vector((0.0, 0.0, 1.0))
+    right_world = fwd_world.cross(up_world).normalized()
+
+    preset = resolve_gait_preset(setup.gait_preset, len(foot_pbs))
+    params = _GAIT_PARAMS.get(preset, _GAIT_PARAMS["BIPED_WALK"])
+    duty = params["duty"]
+    pitch_amp = params["pitch_amp"]
+
+    phases = compute_foot_phases(arm_obj, foot_pbs, fwd_arm, preset)
+
+    # Identify pelvis/hips bone for vertical bob & lateral weight shift
+    pelvis_pb: Optional[bpy.types.PoseBone] = None
+    if setup.pelvis_bone and setup.pelvis_bone in arm_obj.pose.bones:
+        pelvis_pb = arm_obj.pose.bones[setup.pelvis_bone]
+    else:
+        detected = rig_analyzer.auto_detect_rig_controls(arm_obj)
+        pelvis_pb = detected.get("pelvis")
+
+    # Find associated IK pole bones (if any) so knees track cleanly
+    pole_infos = []
+    seen_poles: set[str] = set()
+    for i, fpb in enumerate(foot_pbs):
+        found = _find_associated_pole(arm_obj, fpb)
+        if found is not None:
+            pole_pb, _chain = found
+            if pole_pb.name not in seen_poles and pole_pb != root_pb and pole_pb != pelvis_pb:
+                seen_poles.add(pole_pb.name)
+                pole_infos.append((i, fpb, pole_pb))
+
+    # Action setup
+    action_name = action_name or f"FW_SrcWalk_{arm_obj.name}"
+    action, _slot, bag = compat.ensure_object_action(
+        arm_obj, action_name, clear_existing=True, use_fake_user=True
+    )
+
+    # Reset tracked bones to rest pose first so rest world matrices are exact
+    tracked_pbs = [root_pb]
+    if pelvis_pb is not None and pelvis_pb != root_pb:
+        tracked_pbs.append(pelvis_pb)
+    tracked_pbs.extend(foot_pbs)
+    tracked_pbs.extend([p[2] for p in pole_infos])
+
+    saved_bases = {pb.name: pb.matrix_basis.copy() for pb in arm_obj.pose.bones}
+    for pb in arm_obj.pose.bones:
+        pb.matrix_basis = Matrix.Identity(4)
+    bpy.context.view_layer.update()
+
+    rest_world = {
+        pb.name: (arm_world @ pb.bone.matrix_local).copy() for pb in tracked_pbs
+    }
+
+    cycle_frames = max(8, int(setup.cycle_frames))
+    frames = [float(1 + k) for k in range(cycle_frames + 1)]
+    stride = float(setup.stride_length)
+    step_h = float(setup.step_height)
+    bob_amp = float(setup.hip_bob)
+    sway_amp = float(setup.hip_sway)
+
+    basis_records: dict[str, list[Matrix]] = {pb.name: [] for pb in tracked_pbs}
+
+    try:
+        for k in range(cycle_frames + 1):
+            t_norm = float(k) / float(cycle_frames)  # 0.0 -> 1.0 inclusive
+
+            # 1. Root stays at rest in place (or bobs if pelvis == root)
+            root_delta = Vector((0.0, 0.0, 0.0))
+            if pelvis_pb is None or pelvis_pb == root_pb:
+                bob_z = -bob_amp * math.cos(4.0 * math.pi * t_norm)
+                sway_x = sway_amp * math.sin(2.0 * math.pi * t_norm)
+                root_delta = up_world * bob_z + right_world * sway_x
+
+            m_root_w = Matrix.Translation(root_delta) @ rest_world[root_pb.name]
+            root_basis = arm_obj.convert_space(
+                pose_bone=root_pb,
+                matrix=m_root_w,
+                from_space="WORLD",
+                to_space="LOCAL",
+            )
+            root_pb.matrix_basis = root_basis
+            basis_records[root_pb.name].append(root_basis.copy())
+
+            # 2. Pelvis / torso bob, sway & subtle yaw counter-rotation
+            if pelvis_pb is not None and pelvis_pb != root_pb:
+                bob_z = -bob_amp * math.cos(4.0 * math.pi * t_norm)
+                sway_x = sway_amp * math.sin(2.0 * math.pi * t_norm)
+                yaw_rad = 0.05 * math.sin(2.0 * math.pi * t_norm)
+                p_rest = rest_world[pelvis_pb.name]
+                p_pos = p_rest.translation + up_world * bob_z + right_world * sway_x
+                p_rot = Matrix.Rotation(yaw_rad, 3, up_world) @ p_rest.to_3x3()
+                m_pelvis_w = Matrix.Translation(p_pos) @ p_rot.to_4x4()
+                bpy.context.view_layer.update()
+                pelvis_basis = arm_obj.convert_space(
+                    pose_bone=pelvis_pb,
+                    matrix=m_pelvis_w,
+                    from_space="WORLD",
+                    to_space="LOCAL",
+                )
+                pelvis_pb.matrix_basis = pelvis_basis
+                basis_records[pelvis_pb.name].append(pelvis_basis.copy())
+
+            bpy.context.view_layer.update()
+
+            # 3. Feet
+            foot_deltas: dict[int, Vector] = {}
+            for i, fpb in enumerate(foot_pbs):
+                u = (t_norm + phases[i]) % 1.0
+                fwd_off, lift_z, pitch_rad = _eval_foot_cycle_offset(
+                    u, duty, stride, step_h, pitch_amp
+                )
+                delta = fwd_world * fwd_off + up_world * lift_z
+                foot_deltas[i] = delta
+                f_rest = rest_world[fpb.name]
+                f_pos = f_rest.translation + delta
+                f_rot = Matrix.Rotation(pitch_rad, 3, right_world) @ f_rest.to_3x3()
+                m_foot_w = Matrix.Translation(f_pos) @ f_rot.to_4x4()
+                foot_basis = arm_obj.convert_space(
+                    pose_bone=fpb,
+                    matrix=m_foot_w,
+                    from_space="WORLD",
+                    to_space="LOCAL",
+                )
+                basis_records[fpb.name].append(foot_basis.copy())
+
+            # 4. Poles follow forward swing at half amplitude
+            for foot_idx, _fpb, pole_pb in pole_infos:
+                fd = foot_deltas[foot_idx]
+                p_rest = rest_world[pole_pb.name]
+                p_pos = p_rest.translation + Vector((fd.x * 0.5, fd.y * 0.5, fd.z * 0.35))
+                m_pole_w = Matrix.Translation(p_pos) @ p_rest.to_3x3().to_4x4()
+                pole_basis = arm_obj.convert_space(
+                    pose_bone=pole_pb,
+                    matrix=m_pole_w,
+                    from_space="WORLD",
+                    to_space="LOCAL",
+                )
+                basis_records[pole_pb.name].append(pole_basis.copy())
+
+    finally:
+        for pb in arm_obj.pose.bones:
+            if pb.name in saved_bases:
+                pb.matrix_basis = saved_bases[pb.name]
+        bpy.context.view_layer.update()
+
+    for pb in tracked_pbs:
+        compat.decompose_and_write_bone_matrices(
+            bag, pb, frames, basis_records[pb.name], interpolation="BEZIER"
+        )
+
+    if assign_as_source:
+        setup.source_action = action
+    return action
+
+
+def _set_ik_pole_angle_towards(
+    arm_obj: bpy.types.Object,
+    chain_pb_name: str,
+    pole_head_local: Vector,
+) -> None:
+    """Compute exact IK ``pole_angle`` so the chain bends cleanly toward ``pole_head_local``."""
+    pb = arm_obj.pose.bones[chain_pb_name]
+    ik_con = next(c for c in pb.constraints if c.type == "IK")
+    # Evaluate bone local X vs direction from parent head to pole
+    root_bone = pb.parent.bone if pb.parent is not None else pb.bone
+    bone_mat = root_bone.matrix_local
+    p_dir = (pole_head_local - root_bone.head_local)
+    chain_axis = (pb.bone.tail_local - root_bone.head_local).normalized()
+    p_proj = p_dir - chain_axis * p_dir.dot(chain_axis)
+    if p_proj.length_squared < 1e-8:
+        return
+    p_proj.normalize()
+    x_axis = (bone_mat.to_3x3() @ Vector((1.0, 0.0, 0.0))).normalized()
+    z_axis = (bone_mat.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+    # Signed angle from bone local X to pole direction around chain_axis
+    x_proj = (x_axis - chain_axis * x_axis.dot(chain_axis)).normalized()
+    dot_val = max(-1.0, min(1.0, x_proj.dot(p_proj)))
+    cross_val = x_proj.cross(p_proj).dot(chain_axis)
+    ik_con.pole_angle = math.atan2(cross_val, dot_val)
+
+
+def create_demo_rig(
+    context: bpy.types.Context,
+    rig_kind: str = "BIPED",
+) -> bpy.types.Object:
+    """Create a complete ready-to-walk IK rig (BIPED or QUADRUPED) and select controls."""
+    scene = context.scene
+    if context.active_object is not None and context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    if rig_kind == "QUADRUPED":
+        name = "FW_Demo_Horse"
+    else:
+        name = "FW_Demo_Biped"
+
+    arm_data = bpy.data.armatures.new(name=name)
+    arm_data.display_type = "OCTAHEDRAL"
+    arm_obj = bpy.data.objects.new(name=name, object_data=arm_data)
+    target_coll = context.collection if context.collection is not None else scene.collection
+    target_coll.objects.link(arm_obj)
+
+    for obj in scene.objects:
+        obj.select_set(False)
+    arm_obj.select_set(True)
+    context.view_layer.objects.active = arm_obj
+
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm_data.edit_bones
+
+    def _add_bone(bname: str, head, tail, parent=None, connected=False):
+        b = eb.new(bname)
+        b.head = Vector(head)
+        b.tail = Vector(tail)
+        if parent is not None:
+            b.parent = parent
+            b.use_connect = connected
+        return b
+
+    ik_setups = []
+    foot_names = []
+
+    if rig_kind == "QUADRUPED":
+        b_root = _add_bone("root", (0.0, 0.0, 0.0), (0.0, -0.50, 0.0))
+        b_pelvis = _add_bone("pelvis", (0.0, 0.60, 1.12), (0.0, 0.25, 1.15), b_root)
+        b_spine = _add_bone("spine", (0.0, 0.25, 1.15), (0.0, -0.20, 1.17), b_pelvis, True)
+        b_chest = _add_bone("chest", (0.0, -0.20, 1.17), (0.0, -0.58, 1.22), b_spine, True)
+        b_neck = _add_bone("neck", (0.0, -0.58, 1.22), (0.0, -0.92, 1.62), b_chest, True)
+        _add_bone("head", (0.0, -0.92, 1.62), (0.0, -1.24, 1.46), b_neck, True)
+        _add_bone("tail", (0.0, 0.60, 1.12), (0.0, 1.05, 0.80), b_pelvis)
+
+        for side, sx in (("L", -0.22), ("R", 0.22)):
+            # Front leg (elbow bends slightly backward +Y)
+            uf = _add_bone(
+                f"front_upper.{side}",
+                (sx, -0.55, 1.10),
+                (sx, -0.50, 0.58),
+                b_chest,
+            )
+            lf = _add_bone(
+                f"front_lower.{side}",
+                (sx, -0.50, 0.58),
+                (sx, -0.55, 0.04),
+                uf,
+                True,
+            )
+            _add_bone(
+                f"hoof_ik_front.{side}",
+                (sx, -0.55, 0.0),
+                (sx, -0.72, 0.0),
+                None,
+            )
+            pf = _add_bone(
+                f"pole_front.{side}",
+                (sx, -0.20, 0.58),
+                (sx, -0.10, 0.58),
+                b_root,
+            )
+            ik_setups.append((lf.name, f"hoof_ik_front.{side}", pf.name, pf.head.copy()))
+            foot_names.append(f"hoof_ik_front.{side}")
+
+            # Rear leg (stifle/knee bends forward -Y)
+            ur = _add_bone(
+                f"rear_upper.{side}",
+                (sx, 0.58, 1.10),
+                (sx, 0.48, 0.60),
+                b_pelvis,
+            )
+            lr = _add_bone(
+                f"rear_lower.{side}",
+                (sx, 0.48, 0.60),
+                (sx, 0.58, 0.04),
+                ur,
+                True,
+            )
+            _add_bone(
+                f"hoof_ik_rear.{side}",
+                (sx, 0.58, 0.0),
+                (sx, 0.41, 0.0),
+                None,
+            )
+            pr = _add_bone(
+                f"pole_rear.{side}",
+                (sx, 0.15, 0.60),
+                (sx, 0.05, 0.60),
+                b_root,
+            )
+            ik_setups.append((lr.name, f"hoof_ik_rear.{side}", pr.name, pr.head.copy()))
+            foot_names.append(f"hoof_ik_rear.{side}")
+    else:
+        b_root = _add_bone("root", (0.0, 0.0, 0.0), (0.0, -0.35, 0.0))
+        b_pelvis = _add_bone("pelvis", (0.0, 0.0, 0.96), (0.0, 0.0, 1.12), b_root)
+        b_spine = _add_bone("spine", (0.0, 0.0, 1.12), (0.0, 0.0, 1.34), b_pelvis, True)
+        b_chest = _add_bone("chest", (0.0, 0.0, 1.34), (0.0, 0.0, 1.54), b_spine, True)
+        _add_bone("head", (0.0, 0.0, 1.54), (0.0, 0.0, 1.78), b_chest, True)
+
+        for side, sx in (("L", -0.11), ("R", 0.11)):
+            th = _add_bone(
+                f"thigh.{side}",
+                (sx, 0.0, 0.96),
+                (sx, -0.04, 0.50),
+                b_pelvis,
+            )
+            sh = _add_bone(
+                f"shin.{side}",
+                (sx, -0.04, 0.50),
+                (sx, 0.0, 0.05),
+                th,
+                True,
+            )
+            _add_bone(
+                f"foot_deform.{side}",
+                (sx, 0.0, 0.05),
+                (sx, -0.18, 0.0),
+                sh,
+                True,
+            )
+            _add_bone(
+                f"foot_ik.{side}",
+                (sx, 0.0, 0.0),
+                (sx, -0.20, 0.0),
+                None,
+            )
+            kp = _add_bone(
+                f"knee_pole.{side}",
+                (sx, -0.45, 0.50),
+                (sx, -0.55, 0.50),
+                b_root,
+            )
+            ik_setups.append((sh.name, f"foot_ik.{side}", kp.name, kp.head.copy()))
+            foot_names.append(f"foot_ik.{side}")
+
+    bpy.ops.object.mode_set(mode="POSE")
+
+    for lower_name, target_name, pole_name, pole_head in ik_setups:
+        pb = arm_obj.pose.bones[lower_name]
+        con = pb.constraints.new("IK")
+        con.target = arm_obj
+        con.subtarget = target_name
+        con.pole_target = arm_obj
+        con.pole_subtarget = pole_name
+        con.chain_count = 2
+        _set_ik_pole_angle_towards(arm_obj, lower_name, pole_head)
+
+    # Select feet + root active in Pose Mode (Blender 5.0+ uses PoseBone.select)
+    for pb in arm_obj.pose.bones:
+        pb.select = False
+    for fn in foot_names:
+        arm_obj.pose.bones[fn].select = True
+    root_pb = arm_obj.pose.bones["root"]
+    root_pb.select = True
+    arm_data.bones.active = root_pb.bone
+
+    bpy.context.view_layer.update()
+    return arm_obj

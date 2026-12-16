@@ -1,0 +1,24 @@
+schema_version = "1.0.0"
+
+id = "footwork_walk"
+version = "1.0.0"
+name = "FootWork Walk Path"
+tagline = "Walk characters and creatures along curves with zero foot slide"
+maintainer = "FootWork Contributors <dev@example.com>"
+type = "add-on"
+
+tags = ["Animation", "Rigging"]
+
+blender_version_min = "5.0.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 FootWork Contributors"]
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "*.pyc",
+  "/.git/",
+  "/tests/",
+  "*.zip",
+]
