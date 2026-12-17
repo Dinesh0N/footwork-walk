@@ -1,4 +1,6 @@
+rust/footwork_core/target/
 __pycache__/
+*.pyc
 *.py[cod]
 *$py.class
 *.blend1

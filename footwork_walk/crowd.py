@@ -81,8 +81,11 @@ def duplicate_rig_hierarchy(
                     changed = True
                     break
 
-    for ob in scene.objects:
-        ob.select_set(ob in rig_objs)
+    for ob in context.view_layer.objects:
+        try:
+            ob.select_set(ob in rig_objs)
+        except Exception:
+            pass
     context.view_layer.objects.active = src_arm
 
     res = bpy.ops.object.duplicate(linked=False)
@@ -95,6 +98,17 @@ def duplicate_rig_hierarchy(
         if not cands:
             raise RuntimeError("Duplicated armature was not found in selection.")
         new_arm = cands[0]
+
+    from . import library_rigs
+
+    for o in context.selected_objects:
+        ov = getattr(o, "override_library", None)
+        if ov is not None:
+            try:
+                ov.is_system_override = False
+            except Exception:
+                pass
+    library_rigs.ensure_rigify_props_overridable(new_arm)
     return new_arm
 
 

@@ -1324,6 +1324,494 @@ def test_o_draw_walk_path():
     print("  PASS: Test O")
 
 
+def test_p_rust_backend_100x_realtime_benchmark():
+    print("[Test P] Rust Native Backend (>=100x Speedup Benchmark & <12ms Real-Time Sliders)...")
+    import time
+    import bmesh
+    from footwork_walk import rust_backend
+
+    assert rust_backend.is_available() is True, "Rust native backend libfootwork_core.so not loaded"
+    assert rust_backend.abi_version() == 200, f"Unexpected ABI version: {rust_backend.abi_version()}"
+
+    scene = reset_scene()
+    scene.frame_start = 1
+    scene.frame_end = 240
+    res = bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN")
+    assert res == {"FINISHED"}
+    arm = bpy.context.active_object
+
+    # Build 40x40 grid triangulated -> 3,200 triangles spanning X in [-6, 6], Y in [-16, 2]
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=40, y_segments=40, size=1.0)
+    for v in bm.verts:
+        wx = v.co.x * 6.0
+        wy = -7.0 + v.co.y * 9.0
+        wz = 0.20 * math.sin(0.35 * wx) + 0.08 * max(0.0, -wy)
+        if wy < -6.5:
+            wz += 0.14
+        if wy < -9.5:
+            wz += 0.14
+        v.co = Vector((wx, wy, wz))
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    mesh = bpy.data.meshes.new("FW_BenchTerrain")
+    bm.to_mesh(mesh)
+    bm.free()
+    assert len(mesh.polygons) == 3200, f"Expected 3200 tris, got {len(mesh.polygons)}"
+    terrain_obj = bpy.data.objects.new("FW_BenchTerrain", mesh)
+    scene.collection.objects.link(terrain_obj)
+
+    res = bpy.ops.footwork.quick_walk_path()
+    assert res == {"FINISHED"}
+    setup = scene.footwork_state.setups[0]
+    pts = setup.path_object.data.splines[0].bezier_points
+    ctrl_coords = [
+        Vector((-0.8, 0.0, 0.0)),
+        Vector((1.2, -4.5, 0.36)),
+        Vector((-1.0, -9.0, 0.84)),
+        Vector((0.6, -13.5, 1.08)),
+    ]
+    for bp, co in zip(pts, ctrl_coords):
+        bp.co = co
+        bp.handle_left_type = "AUTO"
+        bp.handle_right_type = "AUTO"
+    setup.path_object.data.update_tag()
+
+    look_target = bpy.data.objects.new("FW_BenchLookAt", None)
+    look_target.location = Vector((2.0, -7.0, 1.7))
+    scene.collection.objects.link(look_target)
+
+    setup.ground_mode = "TERRAIN_MESH"
+    setup.ground_object = terrain_obj
+    setup.stair_mode = True
+    ev = setup.path_events.add()
+    ev.event_type = "GAIT"
+    ev.path_factor = 0.50
+    ev.gait = "BIPED_RUN"
+    ev.blend_distance = 1.0
+    setup.look_at_target = look_target
+    setup.look_at_influence = 1.0
+    setup.adaptive_slope_speed = 0.35
+    setup.terrain_foot_conform = 1.0
+    setup.step_impact_weight = 0.35
+    setup.prevent_foot_collision = True
+
+    # Warmup 2 solves (caches terrain BVH, gait variants, curve/bag lookups)
+    footwork_solver.solve_walk_on_path(scene, setup)
+    footwork_solver.solve_walk_on_path(scene, setup)
+    assert setup.last_backend_used == "Rust Native", f"Expected Rust backend, got {setup.last_backend_used!r}"
+
+    times_ms = []
+    for _ in range(10):
+        t0 = time.perf_counter()
+        footwork_solver.solve_walk_on_path(scene, setup)
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    mean_ms = sum(times_ms) / len(times_ms)
+    min_ms = min(times_ms)
+    python_baseline_ms = 624.73
+    speedup = python_baseline_ms / max(mean_ms, 1e-6)
+
+    max_drift, _c, _p, root_pos, _rr, _fp = measure_evaluated_stance_drift(
+        scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 240
+    )
+    travel = (root_pos[-1] - root_pos[0]).length
+
+    assert mean_ms < 6.20, (
+        f"Rust solver mean {mean_ms:.3f}ms ({speedup:.1f}x vs {python_baseline_ms}ms) did not achieve >=100x (<6.20ms)"
+    )
+    assert speedup >= 100.0, f"Speedup {speedup:.1f}x < 100x"
+    assert travel > 8.0, f"240f terrain travel too short: {travel:.2f}m"
+    assert max_drift < 0.001, f"Rust 240f stance drift too high: {max_drift*1000:.4f}mm"
+
+    # Real-time biomechanics slider adjustment check (< 12.0 ms regen + full 240f solve)
+    slot = compat.find_object_slot(setup.solved_action, arm)
+    bag = compat.get_channelbag(setup.solved_action, slot)
+    fc_foot_z = bag.fcurves.find(compat.pose_bone_data_path("foot_ik.L", "location"), index=2)
+    z_before = [float(fc_foot_z.evaluate(float(f))) for f in range(1, 241)]
+
+    slider_times_ms = []
+    for attr, val in (
+        ("stride_length", 0.96),
+        ("step_height", 0.22),
+        ("arm_swing_amount", 1.55),
+        ("foot_roll_amount", 1.40),
+        ("torso_lean_deg", 7.0),
+    ):
+        ts0 = time.perf_counter()
+        setattr(setup, attr, val)
+        slider_times_ms.append((time.perf_counter() - ts0) * 1000.0)
+
+    live_mean_ms = sum(slider_times_ms) / len(slider_times_ms)
+    live_max_ms = max(slider_times_ms)
+    z_after = [float(fc_foot_z.evaluate(float(f))) for f in range(1, 241)]
+    max_curve_delta = max(abs(a - b) for a, b in zip(z_after, z_before))
+    drift_live, _c2, _p2, _rp2, _rr2, _fp2 = measure_evaluated_stance_drift(
+        scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 240
+    )
+
+    print(
+        f"  RustMean={mean_ms:.3f}ms (Min={min_ms:.3f}ms) | Speedup={speedup:.1f}x vs 624.73ms | "
+        f"LiveSlidersMean={live_mean_ms:.2f}ms Max={live_max_ms:.2f}ms (dZ={max_curve_delta:.3f}m) | "
+        f"Drifts=({max_drift*1000:.4f}, {drift_live*1000:.4f})mm"
+    )
+    assert max_curve_delta > 0.01, "Biomechanics slider changes did not update solved F-curves"
+    assert live_mean_ms < 12.0, f"Live slider regen+solve mean {live_mean_ms:.2f}ms >= 12.0ms"
+    assert drift_live < 0.001, f"Live slider stance drift too high: {drift_live*1000:.4f}mm"
+    print("  PASS: Test P")
+
+
+def test_q_linked_collection_and_library_override_rigs():
+    print("[Test Q] Linked Collection Instance Auto-Override & Linked Crowd Sync...")
+    from footwork_walk import library_rigs
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        lib_path = os.path.join(tmpdir, "rigify_character_lib.blend")
+
+        # 1. Author a clean library file containing Rigify Human inside collection 'LinkedCharCol'
+        scene_lib = reset_scene()
+        lib_col = bpy.data.collections.new("LinkedCharCol")
+        scene_lib.collection.children.link(lib_col)
+        vl = bpy.context.view_layer
+        for lc in vl.layer_collection.children:
+            if lc.collection == lib_col:
+                vl.active_layer_collection = lc
+                break
+
+        res = bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN")
+        assert res == {"FINISHED"}
+        lib_arm = bpy.context.active_object
+        # Move any generated objects (e.g. widget helpers) cleanly under lib_col hierarchy or lib_col
+        if lib_arm.name not in lib_col.objects:
+            lib_col.objects.link(lib_arm)
+        for col in list(lib_arm.users_collection):
+            if col != lib_col:
+                col.objects.unlink(lib_arm)
+
+        # Give library arm an initial action to ensure linked action immutability is respected
+        lib_act, lib_slot, lib_bag = compat.ensure_object_action(
+            lib_arm, "FW_LinkedLibSource", clear_existing=True
+        )
+        compat.write_fcurve_samples(
+            lib_bag,
+            compat.pose_bone_data_path("torso", "location"),
+            2,
+            [1, 25],
+            [0.05, 0.05],
+            group_name="torso",
+        )
+        bpy.ops.wm.save_as_mainfile(filepath=lib_path)
+
+        # 2. Link collection into a fresh scene as a transformed Collection Instance Empty
+        scene = reset_scene()
+        with bpy.data.libraries.load(lib_path, link=True) as (data_from, data_to):
+            data_to.collections = [c for c in data_from.collections if c == "LinkedCharCol"]
+        assert len(data_to.collections) == 1, "Failed to link LinkedCharCol"
+        linked_col = data_to.collections[0]
+
+        inst_empty = bpy.data.objects.new("Hero_LinkedInstance", None)
+        inst_empty.instance_type = "COLLECTION"
+        inst_empty.instance_collection = linked_col
+        target_loc = Vector((2.5, -1.0, 0.35))
+        target_rot_z = math.radians(25.0)
+        inst_empty.matrix_world = Matrix.Translation(target_loc) @ Matrix.Rotation(target_rot_z, 4, "Z")
+        scene.collection.objects.link(inst_empty)
+        bpy.context.view_layer.update()
+
+        status = library_rigs.inspect_rig_link_status(inst_empty)
+        assert status["is_linked_instance"] is True, f"Expected linked instance detection, got {status}"
+
+        for ob in list(bpy.context.selected_objects):
+            ob.select_set(False)
+        inst_empty.select_set(True)
+        bpy.context.view_layer.objects.active = inst_empty
+
+        res_ov = bpy.ops.footwork.make_override_and_walk()
+        assert res_ov == {"FINISHED"}, f"make_override_and_walk failed: {res_ov}"
+        assert len(scene.footwork_state.setups) == 1
+        setup = scene.footwork_state.setups[0]
+        arm_ov = setup.armature_object
+        assert arm_ov is not None
+        assert arm_ov.override_library is not None, "Armature should be a Library Override"
+        assert arm_ov.library is None, "Overridden armature must live locally, not linked directly"
+        assert (arm_ov.matrix_world.translation - target_loc).length < 1e-3, (
+            f"World origin mismatch after override: {arm_ov.matrix_world.translation} vs {target_loc}"
+        )
+        for pb_name in ("thigh_parent.L", "thigh_parent.R"):
+            if pb_name in arm_ov.pose.bones and "IK_Stretch" in arm_ov.pose.bones[pb_name]:
+                assert arm_ov.pose.bones[pb_name]["IK_Stretch"] == 0.0
+
+        drift_ov, _c, _p, rp_ov, _rr, _fp = measure_evaluated_stance_drift(
+            scene, arm_ov, ["foot_ik.L", "foot_ik.R"], 1, 96
+        )
+        travel_ov = (rp_ov[-1] - rp_ov[0]).length
+        assert travel_ov > 2.5, f"Overridden Rigify travel too short: {travel_ov:.2f}m"
+        assert drift_ov < 0.001, f"Overridden Rigify stance drift too high: {drift_ov*1000:.4f}mm"
+
+        # Linked library action must remain untouched
+        linked_acts = [a for a in bpy.data.actions if a.library is not None and a.name == "FW_LinkedLibSource"]
+        assert linked_acts and linked_acts[0] != setup.solved_action
+
+        # 3. Duplicate overridden rig into a crowd + test sync_crowd_live
+        res_cr = bpy.ops.footwork.create_crowd(
+            count=2, formation="SIDE_BY_SIDE", lane_spacing=1.1, speed_variation=0.0, seed=5
+        )
+        assert res_cr == {"FINISHED"} and len(scene.footwork_state.setups) == 2
+        s0, s1 = scene.footwork_state.setups[0], scene.footwork_state.setups[1]
+        assert s1.armature_object != s0.armature_object
+        s0.sync_crowd_live = True
+        s0.speed_scale = 1.35
+        assert abs(s1.speed_scale - 1.35) < 1e-4, f"sync_crowd_live failed: s1.speed_scale={s1.speed_scale}"
+
+        d_c0 = measure_evaluated_stance_drift(scene, s0.armature_object, ["foot_ik.L", "foot_ik.R"], 1, 96)[0]
+        d_c1 = measure_evaluated_stance_drift(scene, s1.armature_object, ["foot_ik.L", "foot_ik.R"], 1, 96)[0]
+        assert d_c0 < 0.001 and d_c1 < 0.001, f"Override crowd drift too high: {d_c0*1000:.4f}, {d_c1*1000:.4f}mm"
+
+    print(
+        f"  OverrideArm={arm_ov.name} Travel={travel_ov:.2f}m | CrowdSyncedSpeed={s1.speed_scale:.2f} | "
+        f"Drifts=({drift_ov*1000:.4f}, {d_c0*1000:.4f}, {d_c1*1000:.4f})mm"
+    )
+    print("  PASS: Test Q")
+
+
+def test_r_nla_additive_layer_and_path_utilities():
+    print("[Test R] NLA FootWork_Base + Additive Acting Layer & Path Utilities...")
+    scene = reset_scene()
+    bpy.ops.footwork.create_demo_rig(rig_kind="BIPED")
+    arm = bpy.context.active_object
+    bpy.ops.footwork.quick_walk_path()
+    setup = scene.footwork_state.setups[0]
+
+    # Sample chest world forward before additive layer
+    act_bone = "chest" if "chest" in arm.pose.bones else "head"
+    pb = arm.pose.bones[act_bone]
+    fwd_local = (pb.bone.matrix_local.to_3x3().inverted() @ Vector((0.0, -1.0, 0.0))).normalized()
+
+    def sample_bone_fwd(frame: int) -> Vector:
+        saved_f = scene.frame_current
+        try:
+            scene.frame_set(frame)
+            dg = bpy.context.evaluated_depsgraph_get()
+            ea = arm.evaluated_get(dg)
+            return ((ea.matrix_world @ ea.pose.bones[act_bone].matrix).to_3x3() @ fwd_local).normalized()
+        finally:
+            scene.frame_set(saved_f)
+
+    f_before = sample_bone_fwd(48)
+
+    # Create additive acting clip rotating chest yaw +0.55 rad (~31.5 deg)
+    acting_act = bpy.data.actions.new("FW_ActingTwist")
+    acting_act.use_fake_user = True
+    act_slot = compat.get_or_create_object_slot(acting_act, arm)
+    act_bag = compat.ensure_channelbag(acting_act, act_slot)
+    z_local = (pb.bone.matrix_local.to_3x3().inverted() @ Vector((0.0, 0.0, 1.0))).normalized()
+    from mathutils import Quaternion
+    q_add = Quaternion(z_local, 0.55)
+    frames_act = [1, 48, 96]
+    if pb.rotation_mode == "QUATERNION":
+        dp = compat.pose_bone_data_path(act_bone, "rotation_quaternion")
+        for idx, comp in enumerate((q_add.w, q_add.x, q_add.y, q_add.z)):
+            compat.write_fcurve_samples(act_bag, dp, idx, frames_act, [comp, comp, comp], group_name=act_bone)
+    else:
+        dp = compat.pose_bone_data_path(act_bone, "rotation_euler")
+        e_add = q_add.to_euler(pb.rotation_mode)
+        for idx, comp in enumerate((e_add.x, e_add.y, e_add.z)):
+            compat.write_fcurve_samples(act_bag, dp, idx, frames_act, [comp, comp, comp], group_name=act_bone)
+
+    setup.acting_action = acting_act
+    res_nla = bpy.ops.footwork.push_to_nla()
+    assert res_nla == {"FINISHED"}, f"push_to_nla failed: {res_nla}"
+    assert setup.use_nla_layer is True
+    assert arm.animation_data.use_nla is True
+    assert "FootWork_Base" in arm.animation_data.nla_tracks
+
+    f_after = sample_bone_fwd(48)
+    nla_delta_deg = math.degrees(f_before.angle(f_after))
+    drift_nla = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)[0]
+    assert nla_delta_deg > 18.0, f"Additive NLA acting layer did not blend onto {act_bone}: {nla_delta_deg:.1f}deg"
+    assert drift_nla < 0.001, f"NLA walk stance drift too high: {drift_nla*1000:.4f}mm"
+
+    # Toggle NLA off -> returns cleanly to direct solved_action playback
+    setup.use_nla_layer = False
+    assert arm.animation_data.use_nla is False
+    assert arm.animation_data.action == setup.solved_action
+
+    # Path Utility 1: Reverse Path
+    _d, _c, _p, rp_orig, _rr, _fp = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    res_rev = bpy.ops.footwork.reverse_path()
+    assert res_rev == {"FINISHED"}
+    drift_rev, _c, _p, rp_rev, _rr, _fp = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    assert (rp_rev[0] - rp_orig[-1]).xy.length < 0.4 or rp_rev[-1].y > rp_rev[0].y, (
+        f"Path did not reverse walk direction: orig=({rp_orig[0].y:.2f}->{rp_orig[-1].y:.2f}) rev=({rp_rev[0].y:.2f}->{rp_rev[-1].y:.2f})"
+    )
+    assert drift_rev < 0.001, f"Reverse path stance drift too high: {drift_rev*1000:.4f}mm"
+
+    # Path Utility 2: Snap Path to Ground
+    bpy.ops.footwork.reverse_path()  # flip back to canonical forward
+    ground_mesh = bpy.data.meshes.new("FW_SnapPlane")
+    ground_mesh.from_pydata([(-8.0, 8.0, 0.75), (8.0, 8.0, 0.75), (8.0, -12.0, 0.75), (-8.0, -12.0, 0.75)], [], [(0, 1, 2, 3)])
+    ground_mesh.update()
+    snap_ground = bpy.data.objects.new("FW_SnapPlane", ground_mesh)
+    scene.collection.objects.link(snap_ground)
+    setup.ground_mode = "TERRAIN_MESH"
+    setup.ground_object = snap_ground
+
+    bps = setup.path_object.data.splines[0].bezier_points
+    for bp, bad_z in zip(bps, (0.1, 1.4, -0.3, 2.0)):
+        bp.co.z = bad_z
+    setup.path_object.data.update_tag()
+    res_snap = bpy.ops.footwork.snap_path_to_ground()
+    assert res_snap == {"FINISHED"}
+    mw_c = setup.path_object.matrix_world
+    snapped_zs = [(mw_c @ bp.co).z for bp in setup.path_object.data.splines[0].bezier_points]
+    assert all(abs(z - 0.75) < 1e-3 for z in snapped_zs), f"Snap to ground missed 0.75: {snapped_zs}"
+    drift_snap = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)[0]
+    assert drift_snap < 0.001
+
+    # Path Utility 3: Smooth Path
+    bps = setup.path_object.data.splines[0].bezier_points
+    bps.add(2)
+    zigzag = [Vector((0.9 * (1 if i % 2 else -1), -i * 1.1, 0.75)) for i in range(6)]
+    for bp, zco in zip(bps, zigzag):
+        bp.co = zco
+        bp.handle_left_type = "AUTO"
+        bp.handle_right_type = "AUTO"
+    setup.path_object.data.update_tag()
+    raw_amp = max(abs(bp.co.x) for bp in bps[1:-1])
+    res_sm = bpy.ops.footwork.smooth_path(iterations=3)
+    assert res_sm == {"FINISHED"}
+    smooth_amp = max(abs(bp.co.x) for bp in setup.path_object.data.splines[0].bezier_points[1:-1])
+    assert smooth_amp < raw_amp * 0.60, f"Smooth path did not attenuate zig-zag: {raw_amp:.3f} -> {smooth_amp:.3f}"
+    drift_sm = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)[0]
+    assert drift_sm < 0.001
+
+    print(
+        f"  NLA_Delta={nla_delta_deg:.1f}deg | SnappedZs={[round(z, 3) for z in snapped_zs]} | "
+        f"SmoothX={raw_amp:.2f}->{smooth_amp:.2f}m | Drifts=({drift_nla*1000:.4f}, {drift_rev*1000:.4f}, {drift_snap*1000:.4f}, {drift_sm*1000:.4f})mm"
+    )
+    print("  PASS: Test R")
+
+
+def test_s_adaptive_slope_impact_weight_and_foot_collision_guard():
+    print("[Test S] Adaptive Slope Speed/Lean/Conform, Step Impact Cushion & Foot Collision Guard...")
+    scene = reset_scene()
+    scene.frame_end = 96
+    res = bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN")
+    assert res == {"FINISHED"}
+    arm = bpy.context.active_object
+
+    # ~18-deg uphill ramp rising along -Y
+    slope_tan = math.tan(math.radians(18.0))
+    ramp_mesh = bpy.data.meshes.new("FW_Ramp18Deg")
+    ramp_mesh.from_pydata(
+        [
+            (-4.0, 3.0, -3.0 * slope_tan),
+            (4.0, 3.0, -3.0 * slope_tan),
+            (4.0, -10.0, 10.0 * slope_tan),
+            (-4.0, -10.0, 10.0 * slope_tan),
+        ],
+        [],
+        [(0, 1, 2, 3)],
+    )
+    ramp_mesh.update()
+    ramp_obj = bpy.data.objects.new("FW_Ramp18Deg", ramp_mesh)
+    scene.collection.objects.link(ramp_obj)
+
+    bpy.ops.footwork.quick_walk_path()
+    setup = scene.footwork_state.setups[0]
+    pts = setup.path_object.data.splines[0].bezier_points
+    for idx in range(4):
+        y = -7.0 * (idx / 3.0)
+        pts[idx].co = Vector((0.0, y, (-y) * slope_tan))
+        pts[idx].handle_left_type = "AUTO"
+        pts[idx].handle_right_type = "AUTO"
+    setup.path_object.data.update_tag()
+    setup.ground_mode = "TERRAIN_MESH"
+    setup.ground_object = ramp_obj
+
+    # 1. adaptive_slope_speed=0.0 vs 1.0 + terrain_foot_conform + slope_lean_amount
+    setup.adaptive_slope_speed = 0.0
+    setup.terrain_foot_conform = 0.0
+    setup.align_slope_pitch = True
+    setup.slope_lean_amount = 0.0
+    _d0, _c0, _p0, rp0, rr0, _fp0 = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    travel_flat_spd = (rp0[-1] - rp0[0]).length
+
+    def sample_bone_fwd_z(frame: int, bone_name: str) -> float:
+        saved_f = scene.frame_current
+        try:
+            scene.frame_set(frame)
+            dg = bpy.context.evaluated_depsgraph_get()
+            ea = arm.evaluated_get(dg)
+            pb = ea.pose.bones[bone_name]
+            fl = (pb.bone.matrix_local.to_3x3().inverted() @ Vector((0.0, -1.0, 0.0))).normalized()
+            return float(((ea.matrix_world @ pb.matrix).to_3x3() @ fl).normalized().z)
+        finally:
+            scene.frame_set(saved_f)
+
+    # Sample a planted left-foot frame to compare terrain conform angle
+    steps_0 = footwork_solver.get_overlay_footsteps(arm.name)
+    left_mid_f = next(st["frame_start"] + (st["frame_end"] - st["frame_start"]) // 2 for st in steps_0 if st["foot"] == "foot_ik.L" and st["frame_end"] > st["frame_start"] + 2)
+    foot_fwd_z_no_conform = sample_bone_fwd_z(left_mid_f, "foot_ik.L")
+    root_fwd_z_no_lean = sample_bone_fwd_z(48, "root")
+
+    setup.adaptive_slope_speed = 1.0
+    setup.terrain_foot_conform = 1.0
+    setup.slope_lean_amount = 1.5
+    drift_slope, _c1, _p1, rp1, rr1, _fp1 = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    travel_slope_spd = (rp1[-1] - rp1[0]).length
+    foot_fwd_z_conform = sample_bone_fwd_z(left_mid_f, "foot_ik.L")
+    root_fwd_z_lean = sample_bone_fwd_z(48, "root")
+
+    assert travel_slope_spd < travel_flat_spd * 0.90, (
+        f"adaptive_slope_speed did not slow uphill pace: {travel_slope_spd:.2f} vs {travel_flat_spd:.2f}"
+    )
+    conform_deg = math.degrees(math.asin(max(-1.0, min(1.0, foot_fwd_z_conform))) - math.asin(max(-1.0, min(1.0, foot_fwd_z_no_conform))))
+    assert abs(conform_deg) > 6.0, f"terrain_foot_conform did not pitch planted foot to ramp: d={conform_deg:.1f}deg"
+    lean_deg = math.degrees(math.asin(max(-1.0, min(1.0, root_fwd_z_no_lean))) - math.asin(max(-1.0, min(1.0, root_fwd_z_lean))))
+    assert abs(lean_deg) > 2.0, f"slope_lean_amount did not tilt uphill body pitch: d={lean_deg:.1f}deg"
+    assert drift_slope < 0.001, f"Adaptive slope stance drift too high: {drift_slope*1000:.4f}mm"
+
+    # 2. step_impact_weight
+    setup.ground_mode = "FLAT"
+    setup.adaptive_slope_speed = 0.0
+    setup.align_slope_pitch = False
+    setup.step_impact_weight = 0.0
+    _d2, _c2, _p2, rp_no_imp, _rr2, _fp2 = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    min_root_z_no_imp = min(p.z for p in rp_no_imp[10:])
+
+    setup.step_impact_weight = 1.0
+    drift_imp, _c3, _p3, rp_imp, _rr3, _fp3 = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    min_root_z_imp = min(p.z for p in rp_imp[10:])
+    assert min_root_z_imp < min_root_z_no_imp - 0.004, (
+        f"step_impact_weight=1.0 did not add impact cushion dip: {min_root_z_imp:.4f} vs {min_root_z_no_imp:.4f}"
+    )
+    assert drift_imp < 0.001, f"Step impact cushion stance drift too high: {drift_imp*1000:.4f}mm"
+
+    # 3. prevent_foot_collision + min_foot_separation
+    setup.step_impact_weight = 0.0
+    setup.step_width_offset = -0.14  # deliberately pull left & right tracks close together
+    setup.prevent_foot_collision = False
+    _d4, _c4, _p4, _rp4, _rr4, fp_nocoll = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    min_sep_off = min((fp_nocoll["foot_ik.L"][i] - fp_nocoll["foot_ik.R"][i]).xy.length for i in range(len(fp_nocoll["foot_ik.L"])))
+
+    setup.prevent_foot_collision = True
+    setup.min_foot_separation = 0.24
+    drift_coll, _c5, _p5, _rp5, _rr5, fp_coll = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    min_sep_on = min((fp_coll["foot_ik.L"][i] - fp_coll["foot_ik.R"][i]).xy.length for i in range(len(fp_coll["foot_ik.L"])))
+
+    assert min_sep_on > min_sep_off + 0.03 and min_sep_on >= 0.20, (
+        f"Foot collision guard failed: min_sep_off={min_sep_off:.3f}m -> min_sep_on={min_sep_on:.3f}m"
+    )
+    assert drift_coll < 0.001, f"Foot collision guard stance drift too high: {drift_coll*1000:.4f}mm"
+
+    print(
+        f"  UphillTravel={travel_flat_spd:.2f}->{travel_slope_spd:.2f}m | ConformPitch={conform_deg:.1f}deg Lean={lean_deg:.1f}deg | "
+        f"ImpactDip={(min_root_z_no_imp - min_root_z_imp)*1000:.1f}mm | FootSep={min_sep_off:.3f}->{min_sep_on:.3f}m | "
+        f"Drifts=({drift_slope*1000:.4f}, {drift_imp*1000:.4f}, {drift_coll*1000:.4f})mm"
+    )
+    print("  PASS: Test S")
+
+
 if __name__ == "__main__":
     test_lifecycle()
     test_a_static_biped_quick_walk()
@@ -1341,4 +1829,8 @@ if __name__ == "__main__":
     test_m_look_at_target()
     test_n_multi_character_crowd()
     test_o_draw_walk_path()
+    test_p_rust_backend_100x_realtime_benchmark()
+    test_q_linked_collection_and_library_override_rigs()
+    test_r_nla_additive_layer_and_path_utilities()
+    test_s_adaptive_slope_impact_weight_and_foot_collision_guard()
     print("\nALL FOOTWORK BLENDER 5.3.1 TESTS PASSED SUCCESSFULLY!")

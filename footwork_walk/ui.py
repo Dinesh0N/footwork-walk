@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import bpy
 
-from . import properties, rig_analyzer
+from . import library_rigs, properties, rig_analyzer, rust_backend
 
 
 class FOOTWORK_UL_setup_list(bpy.types.UIList):
@@ -118,6 +118,21 @@ class FOOTWORK_PT_main(bpy.types.Panel):
         if state is None:
             return
 
+        setup = properties.get_active_setup(scene)
+
+        # Engine performance badge
+        eng_row = layout.row(align=True)
+        if rust_backend.is_available():
+            if setup is not None and setup.last_step_count > 0:
+                eng_row.label(
+                    text=f"Rust Native v2.0 • {setup.last_solve_ms:.2f} ms",
+                    icon="LIGHT_SUN",
+                )
+            else:
+                eng_row.label(text="Rust Native Engine v2.0 Active", icon="LIGHT_SUN")
+        else:
+            eng_row.label(text="Python Fallback Solver", icon="INFO")
+
         active_obj = context.active_object
         if active_obj is not None and rig_analyzer.is_rigify_metarig(active_obj):
             col = layout.column(align=True)
@@ -128,6 +143,18 @@ class FOOTWORK_PT_main(bpy.types.Panel):
                 icon="ARMATURE_DATA",
             )
             return
+
+        link_info = library_rigs.inspect_rig_link_status(active_obj)
+        if link_info["needs_override"]:
+            box_ov = layout.box()
+            box_ov.label(text=link_info["label"], icon="LINK_BLEND")
+            col_ov = box_ov.column(align=True)
+            col_ov.scale_y = 1.25
+            col_ov.operator(
+                "footwork.make_override_and_walk",
+                text="Make Override & Walk Path",
+                icon="LIBRARY_DATA_OVERRIDE",
+            )
 
         # Primary 1-click CTA + Draw Path CTA
         col = layout.column(align=True)
@@ -143,8 +170,6 @@ class FOOTWORK_PT_main(bpy.types.Panel):
             icon="GREASEPENCIL",
         )
 
-        setup = properties.get_active_setup(scene)
-
         if len(state.setups) > 1:
             layout.template_list(
                 "FOOTWORK_UL_setup_list",
@@ -159,7 +184,7 @@ class FOOTWORK_PT_main(bpy.types.Panel):
         if setup is None:
             box = layout.box()
             box.label(text="Rigify Human / Biped / Creature:", icon="INFO")
-            box.label(text="1. Select Feet + Root (or just Rig)")
+            box.label(text="1. Select Feet + Root (or Linked Rig)")
             box.label(text="2. Click 'Create Walk Path' above")
             col_rig = layout.column(align=True)
             op_r = col_rig.operator(
@@ -179,11 +204,13 @@ class FOOTWORK_PT_main(bpy.types.Panel):
             op_h.rig_kind = "QUADRUPED"
             return
 
-        if setup.armature_object is not None and rig_analyzer.is_rigify_human_rig(
-            setup.armature_object
-        ):
-            row_badge = layout.row(align=True)
-            row_badge.label(text="Rigify Human Rig Detected", icon="CHECKBOX_HLT")
+        if setup.armature_object is not None:
+            if getattr(setup.armature_object, "override_library", None) is not None:
+                row_ov = layout.row(align=True)
+                row_ov.label(text="Library Override Rig (Editable)", icon="LIBRARY_DATA_OVERRIDE")
+            if rig_analyzer.is_rigify_human_rig(setup.armature_object):
+                row_badge = layout.row(align=True)
+                row_badge.label(text="Rigify Human Rig Detected", icon="CHECKBOX_HLT")
 
         row = layout.row(align=True)
         in_edit = (
@@ -202,6 +229,13 @@ class FOOTWORK_PT_main(bpy.types.Panel):
             text="",
             icon="FILE_REFRESH",
         )
+
+        # Quick path utility row
+        if setup.path_object is not None:
+            p_row = layout.row(align=True)
+            p_row.operator("footwork.reverse_path", text="Reverse", icon="ARROW_LEFTRIGHT")
+            p_row.operator("footwork.smooth_path", text="Smooth", icon="SMOOTHCURVE")
+            p_row.operator("footwork.snap_path_to_ground", text="Snap Ground", icon="SNAP_FACE")
 
         # Status & metrics box
         box = layout.box()
@@ -373,13 +407,21 @@ class FOOTWORK_PT_path_solving(bpy.types.Panel):
         if setup.bank_into_turns:
             layout.prop(setup, "bank_amount")
         layout.prop(setup, "align_slope_pitch")
+        if setup.align_slope_pitch:
+            layout.prop(setup, "slope_lean_amount")
+        layout.prop(setup, "adaptive_slope_speed")
         layout.prop(setup, "anti_overstretch")
+        layout.prop(setup, "step_impact_weight")
+        layout.prop(setup, "prevent_foot_collision")
+        if setup.prevent_foot_collision:
+            layout.prop(setup, "min_foot_separation")
         layout.prop(setup, "head_look_into_turns")
 
         layout.separator()
         layout.prop(setup, "ground_mode")
         if setup.ground_mode == "TERRAIN_MESH":
             layout.prop(setup, "ground_object")
+            layout.prop(setup, "terrain_foot_conform")
 
         layout.prop(setup, "auto_contact_threshold")
         if not setup.auto_contact_threshold:
@@ -611,6 +653,7 @@ class FOOTWORK_PT_crowd(bpy.types.Panel):
 
         layout.prop(setup, "lateral_offset")
         layout.prop(setup, "phase_offset")
+        layout.prop(setup, "sync_crowd_live")
         if setup.crowd_group:
             layout.prop(setup, "crowd_group")
 
@@ -636,6 +679,18 @@ class FOOTWORK_PT_bake_tools(bpy.types.Panel):
         setup = properties.get_active_setup(context.scene)
 
         if setup is not None:
+            nla_box = layout.box()
+            nla_box.label(text="NLA & Acting Layer", icon="NLA")
+            nla_box.prop(setup, "use_nla_layer")
+            sub = nla_box.column(align=True)
+            sub.enabled = setup.use_nla_layer
+            sub.prop(setup, "acting_action")
+            nla_box.operator(
+                "footwork.push_to_nla",
+                text="Push Walk to NLA Strip",
+                icon="NLA_PUSHDOWN",
+            )
+
             col = layout.column(align=True)
             op_exact = col.operator(
                 "footwork.update_walk_path",

@@ -13,10 +13,12 @@ from . import compat, curve_sampler, footwork_solver
 
 
 _IS_SOLVING: bool = False
+_SUPPRESS_DEPTH: int = 0
 _CURVE_SIGS: dict[str, tuple] = {}
 _GROUND_SIGS: dict[str, tuple] = {}
 _TARGET_SIGS: dict[str, tuple] = {}
 _PENDING_QUEUE: list[tuple[str, str]] = []  # (scene_name, arm_name)
+_REGEN_GAIT_QUEUE: set[tuple[str, str]] = set()
 _TIMER_REGISTERED: bool = False
 _DRAW_HANDLE = None
 
@@ -28,9 +30,64 @@ _MARKER_COLORS = {
     "TURN": (0.2, 0.9, 1.0, 0.9),
 }
 
+_CROWD_SYNC_GAIT_ATTRS = (
+    "gait_preset",
+    "cycle_frames",
+    "stride_length",
+    "step_height",
+    "hip_bob",
+    "hip_sway",
+    "rigify_arm_mode",
+    "rigify_disable_ik_stretch",
+    "arm_swing_amount",
+    "arm_spread_deg",
+    "foot_roll_amount",
+    "torso_lean_deg",
+    "step_width_offset",
+    "toe_out_deg",
+)
+
+_CROWD_SYNC_LIVE_ATTRS = (
+    "speed_scale",
+    "ground_mode",
+    "ground_object",
+    "stair_mode",
+    "step_clearance",
+    "body_height_smoothing",
+    "adaptive_slope_speed",
+    "slope_lean_amount",
+    "terrain_foot_conform",
+    "step_impact_weight",
+    "prevent_foot_collision",
+    "min_foot_separation",
+    "turn_smoothing",
+    "bank_into_turns",
+    "bank_amount",
+    "align_slope_pitch",
+    "facing_mode",
+    "facing_angle",
+    "look_at_target",
+    "look_at_influence",
+    "look_at_max_angle",
+    "look_at_pitch",
+    "use_nla_layer",
+    "acting_action",
+)
+
+
+def push_suppress() -> None:
+    global _SUPPRESS_DEPTH
+    _SUPPRESS_DEPTH += 1
+
+
+def pop_suppress() -> None:
+    global _SUPPRESS_DEPTH
+    if _SUPPRESS_DEPTH > 0:
+        _SUPPRESS_DEPTH -= 1
+
 
 def is_solving() -> bool:
-    return _IS_SOLVING
+    return bool(_IS_SOLVING or _SUPPRESS_DEPTH > 0)
 
 
 def _compute_target_signature(target_obj: Optional[bpy.types.Object]) -> tuple:
@@ -45,6 +102,17 @@ def _compute_target_signature(target_obj: Optional[bpy.types.Object]) -> tuple:
     return ("MAT", tuple(round(mw[r][c], 5) for r in range(4) for c in range(4)))
 
 
+def _compute_ground_signature(ground_obj: Optional[bpy.types.Object]) -> tuple:
+    if ground_obj is None:
+        return ()
+    mw = ground_obj.matrix_world
+    mw_sig = tuple(round(mw[r][c], 5) for r in range(4) for c in range(4))
+    mesh = getattr(ground_obj, "data", None)
+    nv = len(mesh.vertices) if mesh is not None and hasattr(mesh, "vertices") else 0
+    np_ = len(mesh.polygons) if mesh is not None and hasattr(mesh, "polygons") else 0
+    return (mw_sig, nv, np_)
+
+
 def record_setup_signatures(setup) -> None:
     """Snapshot curve, ground & target signatures after a solve so we don't re-trigger."""
     if setup.path_object is not None:
@@ -52,27 +120,91 @@ def record_setup_signatures(setup) -> None:
             setup.path_object
         )
     if setup.ground_object is not None:
-        mw = setup.ground_object.matrix_world
-        _GROUND_SIGS[setup.ground_object.name] = tuple(
-            round(mw[r][c], 5) for r in range(4) for c in range(4)
+        _GROUND_SIGS[setup.ground_object.name] = _compute_ground_signature(
+            setup.ground_object
         )
     target_obj = getattr(setup, "look_at_target", None)
     if target_obj is not None:
         _TARGET_SIGS[target_obj.name] = _compute_target_signature(target_obj)
 
 
-def _solve_under_lock(scene: bpy.types.Scene, setup) -> None:
+def _maybe_regen_procedural_source(scene: bpy.types.Scene, setup) -> None:
+    """Regenerate procedural/Rigify walk source cycle if editable and managed by FootWork."""
+    arm_obj = setup.armature_object
+    if arm_obj is None:
+        return
+    src_act = setup.source_action
+    can_regen = src_act is None or (
+        getattr(src_act, "library", None) is None
+        and src_act.name.startswith("FW_SrcWalk_")
+    )
+    if not can_regen:
+        return
+
+    from . import gait_library, procedural_gait
+
+    gait_library.invalidate_rig_variants(arm_obj)
+    target_act_name = src_act.name if src_act is not None else None
+    procedural_gait.generate_procedural_walk_action(
+        scene,
+        arm_obj,
+        setup,
+        action_name=target_act_name,
+        assign_as_source=True,
+        write_action_fcurves=False,
+    )
+
+
+def _solve_under_lock(
+    scene: bpy.types.Scene,
+    setup,
+    regen_gait: bool = False,
+    propagate_crowd: bool = True,
+) -> None:
     global _IS_SOLVING
     if _IS_SOLVING:
         return
     _IS_SOLVING = True
+    push_suppress()
     try:
         record_setup_signatures(setup)
-        footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
+        if regen_gait:
+            _maybe_regen_procedural_source(scene, setup)
+        if setup.source_action is not None and setup.path_object is not None:
+            footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
         record_setup_signatures(setup)
+
+        if propagate_crowd and getattr(setup, "sync_crowd_live", True) and setup.crowd_group:
+            state = getattr(scene, "footwork_state", None)
+            if state is not None:
+                for sib in state.setups:
+                    if (
+                        sib == setup
+                        or sib.crowd_group != setup.crowd_group
+                        or not sib.live_update
+                        or sib.armature_object is None
+                        or sib.path_object is None
+                    ):
+                        continue
+                    for attr in _CROWD_SYNC_LIVE_ATTRS:
+                        try:
+                            setattr(sib, attr, getattr(setup, attr))
+                        except Exception:
+                            pass
+                    if regen_gait:
+                        for attr in _CROWD_SYNC_GAIT_ATTRS:
+                            try:
+                                setattr(sib, attr, getattr(setup, attr))
+                            except Exception:
+                                pass
+                        _maybe_regen_procedural_source(scene, sib)
+                    if sib.source_action is not None:
+                        footwork_solver.solve_walk_on_path(scene, sib, force_reanalyze=False)
+                        record_setup_signatures(sib)
     except Exception as exc:
         setup.status_message = f"Solve error: {exc}"
     finally:
+        pop_suppress()
         _IS_SOLVING = False
 
 
@@ -81,6 +213,8 @@ def _timer_flush_pending():
     _TIMER_REGISTERED = False
     items = list(_PENDING_QUEUE)
     _PENDING_QUEUE.clear()
+    regen_items = set(_REGEN_GAIT_QUEUE)
+    _REGEN_GAIT_QUEUE.clear()
 
     seen: set[tuple[str, str]] = set()
     for scene_name, arm_name in items:
@@ -93,15 +227,16 @@ def _timer_flush_pending():
         state = getattr(scene, "footwork_state", None)
         if state is None:
             continue
+        do_regen = (scene_name, arm_name) in regen_items
         for setup in state.setups:
             if (
                 setup.armature_object is not None
                 and setup.armature_object.name == arm_name
                 and setup.live_update
                 and setup.path_object is not None
-                and setup.source_action is not None
+                and (setup.source_action is not None or do_regen)
             ):
-                _solve_under_lock(scene, setup)
+                _solve_under_lock(scene, setup, regen_gait=do_regen)
                 break
 
     # Tag 3D viewports for redraw
@@ -114,27 +249,33 @@ def _timer_flush_pending():
     return None
 
 
-def schedule_or_solve_setup(scene: bpy.types.Scene, setup) -> None:
-    """Solve immediately in headless mode or coalesce via 30ms timer in UI."""
+def schedule_or_solve_setup(
+    scene: bpy.types.Scene,
+    setup,
+    regen_gait: bool = False,
+) -> None:
+    """Solve immediately in headless mode or coalesce via 8ms (~120Hz) UI timer."""
     if setup.armature_object is None:
         return
     if bpy.app.background:
-        _solve_under_lock(scene, setup)
+        _solve_under_lock(scene, setup, regen_gait=regen_gait)
         return
 
     global _TIMER_REGISTERED
     pair = (scene.name, setup.armature_object.name)
     if pair not in _PENDING_QUEUE:
         _PENDING_QUEUE.append(pair)
+    if regen_gait:
+        _REGEN_GAIT_QUEUE.add(pair)
     if not _TIMER_REGISTERED:
         _TIMER_REGISTERED = True
-        bpy.app.timers.register(_timer_flush_pending, first_interval=0.03)
+        bpy.app.timers.register(_timer_flush_pending, first_interval=0.008)
 
 
 @persistent
 def on_depsgraph_update_post(scene, depsgraph=None) -> None:
     """Detect curve, ground, or look-at target edits and re-solve affected setups."""
-    if _IS_SOLVING or scene is None:
+    if is_solving() or scene is None:
         return
 
     state = getattr(scene, "footwork_state", None)
@@ -145,7 +286,13 @@ def on_depsgraph_update_post(scene, depsgraph=None) -> None:
     if depsgraph is not None:
         for upd in depsgraph.updates:
             if upd.id is not None:
-                updated_ids.add(upd.id.original)
+                orig_id = upd.id.original
+                updated_ids.add(orig_id)
+                if isinstance(orig_id, bpy.types.Action) and "_fw_src_ver" in orig_id:
+                    try:
+                        orig_id["_fw_src_ver"] = int(orig_id["_fw_src_ver"]) + 1
+                    except Exception:
+                        pass
 
     for setup in state.setups:
         if (
@@ -169,6 +316,10 @@ def on_depsgraph_update_post(scene, depsgraph=None) -> None:
             and ground_obj is not None
             and (ground_obj in updated_ids or ground_obj.data in updated_ids)
         )
+        if ground_touched and ground_obj is not None:
+            from . import rust_backend
+
+            rust_backend.invalidate_terrain_cache(ground_obj.name)
 
         # Also check lightweight geometry/transform signature when small enough
         new_sig = curve_sampler.compute_curve_signature(path_obj)
@@ -176,8 +327,7 @@ def on_depsgraph_update_post(scene, depsgraph=None) -> None:
 
         ground_sig_changed = False
         if setup.ground_mode == "TERRAIN_MESH" and ground_obj is not None:
-            mw = ground_obj.matrix_world
-            gsig = tuple(round(mw[r][c], 5) for r in range(4) for c in range(4))
+            gsig = _compute_ground_signature(ground_obj)
             ground_sig_changed = gsig != _GROUND_SIGS.get(ground_obj.name)
 
         target_obj = getattr(setup, "look_at_target", None)
@@ -203,6 +353,7 @@ def on_load_post(_dummy=None) -> None:
     _GROUND_SIGS.clear()
     _TARGET_SIGS.clear()
     _PENDING_QUEUE.clear()
+    _REGEN_GAIT_QUEUE.clear()
     footwork_solver.clear_runtime_caches()
 
 
@@ -326,6 +477,8 @@ def unregister() -> None:
         bpy.app.timers.unregister(_timer_flush_pending)
     _TIMER_REGISTERED = False
     _PENDING_QUEUE.clear()
+    _REGEN_GAIT_QUEUE.clear()
+    _SUPPRESS_DEPTH = 0
 
     if on_depsgraph_update_post in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(on_depsgraph_update_post)

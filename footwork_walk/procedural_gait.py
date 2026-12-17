@@ -7,9 +7,10 @@ import math
 from typing import Optional
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
 
-from . import compat, rig_analyzer
+from . import compat, rig_analyzer, rust_backend
 
 
 _GAIT_PARAMS = {
@@ -167,6 +168,8 @@ def generate_procedural_walk_action(
     setup,
     action_name: Optional[str] = None,
     assign_as_source: bool = True,
+    prime_cache_name: Optional[str] = None,
+    write_action_fcurves: bool = True,
 ) -> bpy.types.Action:
     """Create/overwrite an in-place cyclic walk Slotted Action for ``arm_obj``.
 
@@ -177,8 +180,16 @@ def generate_procedural_walk_action(
         from . import rigify_human
 
         return rigify_human.generate_rigify_human_walk_action(
-            scene, arm_obj, setup, action_name=action_name, assign_as_source=assign_as_source
+            scene,
+            arm_obj,
+            setup,
+            action_name=action_name,
+            assign_as_source=assign_as_source,
+            prime_cache_name=prime_cache_name,
+            write_action_fcurves=write_action_fcurves,
         )
+
+    from . import footwork_solver, live_handlers
 
     root_pb = arm_obj.pose.bones.get(setup.root_bone)
     if root_pb is None:
@@ -212,7 +223,6 @@ def generate_procedural_walk_action(
 
     phases = compute_foot_phases(arm_obj, foot_pbs, fwd_arm, preset)
 
-    # Identify pelvis/hips bone for vertical bob & lateral weight shift
     pelvis_pb: Optional[bpy.types.PoseBone] = None
     if setup.pelvis_bone and setup.pelvis_bone in arm_obj.pose.bones:
         pelvis_pb = arm_obj.pose.bones[setup.pelvis_bone]
@@ -220,7 +230,6 @@ def generate_procedural_walk_action(
         detected = rig_analyzer.auto_detect_rig_controls(arm_obj)
         pelvis_pb = detected.get("pelvis")
 
-    # Find associated IK pole bones (if any) so knees track cleanly
     pole_infos = []
     seen_poles: set[str] = set()
     for i, fpb in enumerate(foot_pbs):
@@ -231,27 +240,17 @@ def generate_procedural_walk_action(
                 seen_poles.add(pole_pb.name)
                 pole_infos.append((i, fpb, pole_pb))
 
-    # Action setup
     action_name = action_name or f"FW_SrcWalk_{arm_obj.name}"
     action, _slot, bag = compat.ensure_object_action(
-        arm_obj, action_name, clear_existing=True, use_fake_user=True
+        arm_obj, action_name, clear_existing=False, use_fake_user=True
     )
 
-    # Reset tracked bones to rest pose first so rest world matrices are exact
     tracked_pbs = [root_pb]
-    if pelvis_pb is not None and pelvis_pb != root_pb:
+    has_pelvis = pelvis_pb is not None and pelvis_pb != root_pb
+    if has_pelvis:
         tracked_pbs.append(pelvis_pb)
     tracked_pbs.extend(foot_pbs)
     tracked_pbs.extend([p[2] for p in pole_infos])
-
-    saved_bases = {pb.name: pb.matrix_basis.copy() for pb in arm_obj.pose.bones}
-    for pb in arm_obj.pose.bones:
-        pb.matrix_basis = Matrix.Identity(4)
-    bpy.context.view_layer.update()
-
-    rest_world = {
-        pb.name: (arm_world @ pb.bone.matrix_local).copy() for pb in tracked_pbs
-    }
 
     cycle_frames = max(8, int(setup.cycle_frames))
     frames = [float(1 + k) for k in range(cycle_frames + 1)]
@@ -260,98 +259,220 @@ def generate_procedural_walk_action(
     bob_amp = float(setup.hip_bob)
     sway_amp = float(setup.hip_sway)
 
-    basis_records: dict[str, list[Matrix]] = {pb.name: [] for pb in tracked_pbs}
+    used_rust = False
+    sampled_world_for_cache: Optional[dict[str, list[Matrix]]] = None
+    foot_names = [pb.name for pb in foot_pbs]
+    primary_names = [root_pb.name] + foot_names
+    sib_candidates = [pb.name for pb in tracked_pbs if pb.name not in set(primary_names)]
 
-    try:
-        for k in range(cycle_frames + 1):
-            t_norm = float(k) / float(cycle_frames)  # 0.0 -> 1.0 inclusive
+    if rust_backend.is_available():
+        space_info, moves_with_root = footwork_solver._get_cached_bone_spaces(
+            scene,
+            arm_obj,
+            root_pb,
+            primary_names,
+            sib_candidates,
+            source_action=None,
+            force_reanalyze=False,
+        )
+        has_complex = any(
+            (pb.name in space_info and space_info[pb.name].mode == "COMPLEX_DEPSGRAPH")
+            for pb in tracked_pbs
+        )
+        if not has_complex:
+            nb = len(tracked_pbs)
+            rest_w_arr = np.empty((nb, 4, 4), dtype=np.float64)
+            parent_off_arr = np.empty((nb, 4, 4), dtype=np.float64)
+            follows_root_list: list[bool] = []
+            root_local_inv = root_pb.bone.matrix_local.inverted()
 
-            # 1. Root stays at rest in place (or bobs if pelvis == root)
-            root_delta = Vector((0.0, 0.0, 0.0))
-            if pelvis_pb is None or pelvis_pb == root_pb:
-                bob_z = -bob_amp * math.cos(4.0 * math.pi * t_norm)
-                sway_x = sway_amp * math.sin(2.0 * math.pi * t_norm)
-                root_delta = up_world * bob_z + right_world * sway_x
+            for bi, pb in enumerate(tracked_pbs):
+                rest_w_arr[bi] = np.array(arm_world @ pb.bone.matrix_local, dtype=np.float64)
+                if bi == 0:
+                    po = space_info[pb.name].parent_offset.inverted()
+                    parent_off_arr[bi] = np.array(po, dtype=np.float64)
+                    follows_root_list.append(False)
+                else:
+                    bs = space_info.get(pb.name)
+                    if bs is not None:
+                        follows_root_list.append(bs.mode == "FOLLOWS_ROOT")
+                        parent_off_arr[bi] = np.array(bs.parent_offset, dtype=np.float64)
+                    else:
+                        fr = footwork_solver._depends_on_bone(arm_obj, pb, root_pb) or (
+                            pb.name in moves_with_root
+                        )
+                        follows_root_list.append(fr)
+                        po_m = (
+                            root_local_inv @ pb.bone.matrix_local
+                            if fr
+                            else pb.bone.matrix_local
+                        )
+                        parent_off_arr[bi] = np.array(po_m, dtype=np.float64)
 
-            m_root_w = Matrix.Translation(root_delta) @ rest_world[root_pb.name]
-            root_basis = arm_obj.convert_space(
-                pose_bone=root_pb,
-                matrix=m_root_w,
-                from_space="WORLD",
-                to_space="LOCAL",
+            p_off_idx = 1 if has_pelvis else 0
+            nf = len(foot_pbs)
+            feet_fr = follows_root_list[1 + p_off_idx : 1 + p_off_idx + nf]
+            poles_fr = follows_root_list[1 + p_off_idx + nf :]
+            pelvis_fr = follows_root_list[1] if has_pelvis else False
+            pole_fidx = [p[0] for p in pole_infos]
+
+            synth = rust_backend.synthesize_generic_cycle_rust(
+                arm_world=np.array(arm_world, dtype=np.float64),
+                fwd_world=np.array([fwd_world.x, fwd_world.y, fwd_world.z], dtype=np.float64),
+                duty=duty,
+                pitch_amp=pitch_amp,
+                cycle_frames=cycle_frames,
+                stride=stride,
+                step_h=step_h,
+                bob_amp=bob_amp,
+                sway_amp=sway_amp,
+                n_feet=nf,
+                n_poles=len(pole_infos),
+                has_pelvis=has_pelvis,
+                pelvis_follows_root=pelvis_fr,
+                feet_follow_root=feet_fr,
+                poles_follow_root=poles_fr,
+                pole_foot_idx=pole_fidx,
+                foot_phases=phases,
+                rest_world=rest_w_arr,
+                parent_offsets=parent_off_arr,
             )
-            root_pb.matrix_basis = root_basis
-            basis_records[root_pb.name].append(root_basis.copy())
+            if synth is not None:
+                basis_arr, world_arr = synth
+                used_rust = True
+                basis_records = {
+                    pb.name: [Matrix(basis_arr[bi, k].tolist()) for k in range(cycle_frames + 1)]
+                    for bi, pb in enumerate(tracked_pbs)
+                }
+                sampled_world_for_cache = {
+                    pb.name: [Matrix(world_arr[bi, k].tolist()) for k in range(cycle_frames + 1)]
+                    for bi, pb in enumerate(tracked_pbs)
+                }
 
-            # 2. Pelvis / torso bob, sway & subtle yaw counter-rotation
-            if pelvis_pb is not None and pelvis_pb != root_pb:
-                bob_z = -bob_amp * math.cos(4.0 * math.pi * t_norm)
-                sway_x = sway_amp * math.sin(2.0 * math.pi * t_norm)
-                yaw_rad = 0.05 * math.sin(2.0 * math.pi * t_norm)
-                p_rest = rest_world[pelvis_pb.name]
-                p_pos = p_rest.translation + up_world * bob_z + right_world * sway_x
-                p_rot = Matrix.Rotation(yaw_rad, 3, up_world) @ p_rest.to_3x3()
-                m_pelvis_w = Matrix.Translation(p_pos) @ p_rot.to_4x4()
-                bpy.context.view_layer.update()
-                pelvis_basis = arm_obj.convert_space(
-                    pose_bone=pelvis_pb,
-                    matrix=m_pelvis_w,
-                    from_space="WORLD",
-                    to_space="LOCAL",
-                )
-                pelvis_pb.matrix_basis = pelvis_basis
-                basis_records[pelvis_pb.name].append(pelvis_basis.copy())
-
-            bpy.context.view_layer.update()
-
-            # 3. Feet
-            foot_deltas: dict[int, Vector] = {}
-            for i, fpb in enumerate(foot_pbs):
-                u = (t_norm + phases[i]) % 1.0
-                fwd_off, lift_z, pitch_rad = _eval_foot_cycle_offset(
-                    u, duty, stride, step_h, pitch_amp
-                )
-                delta = fwd_world * fwd_off + up_world * lift_z
-                foot_deltas[i] = delta
-                f_rest = rest_world[fpb.name]
-                f_pos = f_rest.translation + delta
-                f_rot = Matrix.Rotation(pitch_rad, 3, right_world) @ f_rest.to_3x3()
-                m_foot_w = Matrix.Translation(f_pos) @ f_rot.to_4x4()
-                foot_basis = arm_obj.convert_space(
-                    pose_bone=fpb,
-                    matrix=m_foot_w,
-                    from_space="WORLD",
-                    to_space="LOCAL",
-                )
-                basis_records[fpb.name].append(foot_basis.copy())
-
-            # 4. Poles follow forward swing at half amplitude
-            for foot_idx, _fpb, pole_pb in pole_infos:
-                fd = foot_deltas[foot_idx]
-                p_rest = rest_world[pole_pb.name]
-                p_pos = p_rest.translation + Vector((fd.x * 0.5, fd.y * 0.5, fd.z * 0.35))
-                m_pole_w = Matrix.Translation(p_pos) @ p_rest.to_3x3().to_4x4()
-                pole_basis = arm_obj.convert_space(
-                    pose_bone=pole_pb,
-                    matrix=m_pole_w,
-                    from_space="WORLD",
-                    to_space="LOCAL",
-                )
-                basis_records[pole_pb.name].append(pole_basis.copy())
-
-    finally:
+    if not used_rust:
+        saved_bases = {pb.name: pb.matrix_basis.copy() for pb in arm_obj.pose.bones}
         for pb in arm_obj.pose.bones:
-            if pb.name in saved_bases:
-                pb.matrix_basis = saved_bases[pb.name]
+            pb.matrix_basis = Matrix.Identity(4)
         bpy.context.view_layer.update()
 
+        rest_world = {
+            pb.name: (arm_world @ pb.bone.matrix_local).copy() for pb in tracked_pbs
+        }
+        basis_records = {pb.name: [] for pb in tracked_pbs}
+
+        try:
+            for k in range(cycle_frames + 1):
+                t_norm = float(k) / float(cycle_frames)
+
+                root_delta = Vector((0.0, 0.0, 0.0))
+                if pelvis_pb is None or pelvis_pb == root_pb:
+                    bob_z = -bob_amp * math.cos(4.0 * math.pi * t_norm)
+                    sway_x = sway_amp * math.sin(2.0 * math.pi * t_norm)
+                    root_delta = up_world * bob_z + right_world * sway_x
+
+                m_root_w = Matrix.Translation(root_delta) @ rest_world[root_pb.name]
+                root_basis = arm_obj.convert_space(
+                    pose_bone=root_pb,
+                    matrix=m_root_w,
+                    from_space="WORLD",
+                    to_space="LOCAL",
+                )
+                root_pb.matrix_basis = root_basis
+                basis_records[root_pb.name].append(root_basis.copy())
+
+                if has_pelvis:
+                    bob_z = -bob_amp * math.cos(4.0 * math.pi * t_norm)
+                    sway_x = sway_amp * math.sin(2.0 * math.pi * t_norm)
+                    yaw_rad = 0.05 * math.sin(2.0 * math.pi * t_norm)
+                    p_rest = rest_world[pelvis_pb.name]
+                    p_pos = p_rest.translation + up_world * bob_z + right_world * sway_x
+                    p_rot = Matrix.Rotation(yaw_rad, 3, up_world) @ p_rest.to_3x3()
+                    m_pelvis_w = Matrix.Translation(p_pos) @ p_rot.to_4x4()
+                    bpy.context.view_layer.update()
+                    pelvis_basis = arm_obj.convert_space(
+                        pose_bone=pelvis_pb,
+                        matrix=m_pelvis_w,
+                        from_space="WORLD",
+                        to_space="LOCAL",
+                    )
+                    pelvis_pb.matrix_basis = pelvis_basis
+                    basis_records[pelvis_pb.name].append(pelvis_basis.copy())
+
+                bpy.context.view_layer.update()
+
+                foot_deltas: dict[int, Vector] = {}
+                for i, fpb in enumerate(foot_pbs):
+                    u = (t_norm + phases[i]) % 1.0
+                    fwd_off, lift_z, pitch_rad = _eval_foot_cycle_offset(
+                        u, duty, stride, step_h, pitch_amp
+                    )
+                    delta = fwd_world * fwd_off + up_world * lift_z
+                    foot_deltas[i] = delta
+                    f_rest = rest_world[fpb.name]
+                    f_pos = f_rest.translation + delta
+                    f_rot = Matrix.Rotation(pitch_rad, 3, right_world) @ f_rest.to_3x3()
+                    m_foot_w = Matrix.Translation(f_pos) @ f_rot.to_4x4()
+                    foot_basis = arm_obj.convert_space(
+                        pose_bone=fpb,
+                        matrix=m_foot_w,
+                        from_space="WORLD",
+                        to_space="LOCAL",
+                    )
+                    basis_records[fpb.name].append(foot_basis.copy())
+
+                for foot_idx, _fpb, pole_pb in pole_infos:
+                    fd = foot_deltas[foot_idx]
+                    p_rest = rest_world[pole_pb.name]
+                    p_pos = p_rest.translation + Vector((fd.x * 0.5, fd.y * 0.5, fd.z * 0.35))
+                    m_pole_w = Matrix.Translation(p_pos) @ p_rest.to_3x3().to_4x4()
+                    pole_basis = arm_obj.convert_space(
+                        pose_bone=pole_pb,
+                        matrix=m_pole_w,
+                        from_space="WORLD",
+                        to_space="LOCAL",
+                    )
+                    basis_records[pole_pb.name].append(pole_basis.copy())
+        finally:
+            for pb in arm_obj.pose.bones:
+                if pb.name in saved_bases:
+                    pb.matrix_basis = saved_bases[pb.name]
+            bpy.context.view_layer.update()
+
+    keep_bones = {pb.name for pb in tracked_pbs}
+    for fc in list(bag.fcurves):
+        bn, sfx = compat.extract_pose_bone_from_data_path(fc.data_path)
+        if bn not in keep_bones or sfx not in compat.TRANSFORM_SUFFIXES:
+            bag.fcurves.remove(fc)
+
+    interp = "LINEAR" if used_rust else "BEZIER"
     for pb in tracked_pbs:
         compat.decompose_and_write_bone_matrices(
-            bag, pb, frames, basis_records[pb.name], interpolation="BEZIER"
+            bag, pb, frames, basis_records[pb.name], interpolation=interp
         )
 
+    action["_fw_src_ver"] = int(action.get("_fw_src_ver", 0)) + 1
+
     if assign_as_source:
-        setup.source_action = action
+        live_handlers.push_suppress()
+        try:
+            setup.source_action = action
+        finally:
+            live_handlers.pop_suppress()
+
+    if sampled_world_for_cache is not None:
+        footwork_solver.prime_cycle_cache_from_synthesis(
+            scene=scene,
+            arm_obj=arm_obj,
+            setup=setup,
+            source_action=action,
+            sampled_world=sampled_world_for_cache,
+            src_start=1,
+            src_end=1 + cycle_frames,
+            fwd_arm=fwd_arm,
+            fwd_ref_world=fwd_world,
+            cache_name=prime_cache_name,
+        )
+
     return action
 
 

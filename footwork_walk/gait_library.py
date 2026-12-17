@@ -61,6 +61,20 @@ def _variant_signature(arm_obj: bpy.types.Object, setup, preset: str) -> str:
     )
 
 
+def invalidate_rig_variants(arm_obj: Optional[bpy.types.Object]) -> None:
+    """Clear cached signature tags on procedural variant actions so live slider edits rebuild them."""
+    if arm_obj is None:
+        return
+    suffix = f"_{arm_obj.name}"
+    for act in bpy.data.actions:
+        if getattr(act, "library", None) is None and act.name.startswith("FW_Gait_") and act.name.endswith(suffix):
+            try:
+                if _GAIT_SIG_PROP in act:
+                    del act[_GAIT_SIG_PROP]
+            except Exception:
+                pass
+
+
 def ensure_variant_action(
     scene: bpy.types.Scene,
     arm_obj: bpy.types.Object,
@@ -70,11 +84,15 @@ def ensure_variant_action(
     """Generate (or reuse a cached) procedural cycle for ``preset`` without touching the source."""
     name = f"FW_Gait_{preset}_{arm_obj.name}"
     sig = _variant_signature(arm_obj, setup, preset)
-    act = bpy.data.actions.get(name)
-    if act is not None and act.get(_GAIT_SIG_PROP) == sig:
+    act = bpy.data.actions.get((name, None))
+    if act is not None and getattr(act, "library", None) is not None:
+        act = None
+    had_curves = False
+    if act is not None:
         slot = compat.find_object_slot(act, arm_obj)
         bag = compat.get_channelbag(act, slot)
-        if bag is not None and len(bag.fcurves) > 0:
+        had_curves = bag is not None and len(bag.fcurves) > 0
+        if had_curves and act.get(_GAIT_SIG_PROP) == sig:
             return act
 
     is_rigify = rig_analyzer.is_rigify_human_rig(arm_obj)
@@ -91,6 +109,9 @@ def ensure_variant_action(
     saved_act = ad.action if ad is not None else None
     saved_slot = ad.action_slot if ad is not None else None
 
+    from . import live_handlers
+
+    live_handlers.push_suppress()
     try:
         setup.gait_preset = preset
         if not is_rigify:
@@ -98,13 +119,21 @@ def ensure_variant_action(
             setup.step_height = min(3.0, float(saved["step_height"]) * s_lift)
         setup.cycle_frames = max(8, min(240, int(round(int(saved["cycle_frames"]) * s_cycle))))
         act = procedural_gait.generate_procedural_walk_action(
-            scene, arm_obj, setup, action_name=name, assign_as_source=False
+            scene,
+            arm_obj,
+            setup,
+            action_name=name,
+            assign_as_source=False,
+            prime_cache_name=f"{arm_obj.name}::PRESET:{preset}",
+            write_action_fcurves=(not had_curves),
         )
     finally:
         for key, val in saved.items():
             setattr(setup, key, val)
         setup.source_action = saved_src
-        compat.assign_action_to_object(arm_obj, saved_act, slot=saved_slot)
+        if ad is not None and (ad.action != saved_act or ad.action_slot != saved_slot):
+            compat.assign_action_to_object(arm_obj, saved_act, slot=saved_slot)
+        live_handlers.pop_suppress()
 
     act[_GAIT_SIG_PROP] = sig
     act.use_fake_user = True
@@ -198,7 +227,7 @@ def blend_unsolved_gait_fcurves(
         if max(gait_weights[i][g_idx] for i in range(n)) <= 1e-4:
             continue
         ana = gait_list[g_idx][1]
-        g_action = bpy.data.actions.get(ana.action_name)
+        g_action = bpy.data.actions.get((ana.action_name, None)) or bpy.data.actions.get(ana.action_name)
         if g_action is None:
             continue
         g_slot = compat.find_object_slot(g_action, arm_obj)

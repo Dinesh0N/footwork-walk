@@ -19,6 +19,17 @@ def smooth_points_3d(points: list[Vector], iterations: int = 1) -> list[Vector]:
     n = len(pts)
     if n < 3 or iterations <= 0:
         return pts
+    from . import rust_backend
+
+    if rust_backend.is_available():
+        arr = rust_backend.smooth_simplify_3d_rust(
+            [(p.x, p.y, p.z) for p in pts],
+            smooth_iters=int(iterations),
+            tol=0.0,
+        )
+        if arr is not None and len(arr) >= 2:
+            return [Vector((float(r[0]), float(r[1]), float(r[2]))) for r in arr]
+
     for _ in range(iterations):
         nxt = [pts[0].copy()]
         for i in range(1, n - 1):
@@ -39,12 +50,23 @@ def _point_to_segment_dist(p: Vector, a: Vector, b: Vector) -> float:
 
 
 def simplify_points_3d(points: list[Vector], tolerance: float = 0.08) -> list[Vector]:
-    """Simplify a 3D polyline via Ramer-Douglas-Peucker while keeping endpoints."""
+    """Simplify a 3D polyline via Rust/Python Ramer-Douglas-Peucker while keeping endpoints."""
     n = len(points)
     if n <= 2:
         return [p.copy() for p in points]
 
     tol = max(1e-4, float(tolerance))
+    from . import rust_backend
+
+    if rust_backend.is_available():
+        arr = rust_backend.smooth_simplify_3d_rust(
+            [(p.x, p.y, p.z) for p in points],
+            smooth_iters=0,
+            tol=tol,
+        )
+        if arr is not None and len(arr) >= 2:
+            return [Vector((float(r[0]), float(r[1]), float(r[2]))) for r in arr]
+
     keep = [False] * n
     keep[0] = True
     keep[n - 1] = True

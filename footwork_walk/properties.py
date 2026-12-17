@@ -32,6 +32,20 @@ def _on_live_param_changed(self, context: bpy.types.Context) -> None:
         live_handlers.schedule_or_solve_setup(scene, self)
 
 
+def _on_gait_param_changed(self, context: bpy.types.Context) -> None:
+    if not getattr(self, "live_update", False):
+        return
+    if self.armature_object is None or self.path_object is None:
+        return
+    from . import live_handlers
+
+    if live_handlers.is_solving():
+        return
+    scene = context.scene if context is not None else bpy.context.scene
+    if scene is not None:
+        live_handlers.schedule_or_solve_setup(scene, self, regen_gait=True)
+
+
 class FootWorkFootSlot(bpy.types.PropertyGroup):
     """Single foot/hoof/paw IK target bone slot."""
 
@@ -198,6 +212,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         name="Source Walk Action",
         type=bpy.types.Action,
         description="Original walk cycle action preserved non-destructively",
+        update=_on_live_param_changed,
     )
     solved_action: bpy.props.PointerProperty(
         name="Solved Walk Action",
@@ -254,6 +269,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
             ("MULTI_ALT", "Creature Alternating", "Multi-legged alternating tripod/wave gait"),
         ],
         default="AUTO",
+        update=_on_gait_param_changed,
     )
     cycle_frames: bpy.props.IntProperty(
         name="Cycle Length",
@@ -261,6 +277,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         default=24,
         min=8,
         max=240,
+        update=_on_gait_param_changed,
     )
     stride_length: bpy.props.FloatProperty(
         name="Stride Length",
@@ -269,6 +286,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         min=0.05,
         max=10.0,
         unit="LENGTH",
+        update=_on_gait_param_changed,
     )
     step_height: bpy.props.FloatProperty(
         name="Step Height",
@@ -277,6 +295,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         min=0.01,
         max=3.0,
         unit="LENGTH",
+        update=_on_gait_param_changed,
     )
     hip_bob: bpy.props.FloatProperty(
         name="Hip Bob",
@@ -285,6 +304,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         min=0.0,
         max=0.5,
         unit="LENGTH",
+        update=_on_gait_param_changed,
     )
     hip_sway: bpy.props.FloatProperty(
         name="Hip Sway",
@@ -293,6 +313,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         min=0.0,
         max=0.5,
         unit="LENGTH",
+        update=_on_gait_param_changed,
     )
 
     # Rigify Human biomechanics tuning
@@ -305,11 +326,13 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
             ("KEEP", "Keep Existing Arms", "Do not modify arm pose or IK/FK switches"),
         ],
         default="FK_SWING",
+        update=_on_gait_param_changed,
     )
     rigify_disable_ik_stretch: bpy.props.BoolProperty(
         name="Disable Leg IK Stretch",
         description="Set IK_Stretch = 0.0 on Rigify legs to prevent rubber-hose leg stretching",
         default=True,
+        update=_on_gait_param_changed,
     )
     arm_swing_amount: bpy.props.FloatProperty(
         name="Arm Swing",
@@ -317,6 +340,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         default=1.0,
         min=0.0,
         max=2.5,
+        update=_on_gait_param_changed,
     )
     arm_spread_deg: bpy.props.FloatProperty(
         name="Arm Relax Angle",
@@ -324,6 +348,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         default=9.0,
         min=2.0,
         max=35.0,
+        update=_on_gait_param_changed,
     )
     foot_roll_amount: bpy.props.FloatProperty(
         name="Heel-Toe Roll",
@@ -331,6 +356,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         default=1.0,
         min=0.0,
         max=2.0,
+        update=_on_gait_param_changed,
     )
     torso_lean_deg: bpy.props.FloatProperty(
         name="Forward Lean (°)",
@@ -338,6 +364,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         default=2.5,
         min=-15.0,
         max=30.0,
+        update=_on_gait_param_changed,
     )
     step_width_offset: bpy.props.FloatProperty(
         name="Step Width Offset",
@@ -346,6 +373,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         min=-0.25,
         max=0.40,
         unit="LENGTH",
+        update=_on_gait_param_changed,
     )
     toe_out_deg: bpy.props.FloatProperty(
         name="Toe Out Angle (°)",
@@ -353,6 +381,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         default=5.0,
         min=-15.0,
         max=25.0,
+        update=_on_gait_param_changed,
     )
 
     # Source cycle range & contact detection
@@ -505,10 +534,51 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         default=False,
         update=_on_live_param_changed,
     )
+    slope_lean_amount: bpy.props.FloatProperty(
+        name="Slope Lean Strength",
+        description="Forward/back pitch intensity when walking up or down steep terrain slopes",
+        default=0.35,
+        min=-1.0,
+        max=2.0,
+        update=_on_live_param_changed,
+    )
+    adaptive_slope_speed: bpy.props.FloatProperty(
+        name="Adaptive Slope Speed",
+        description="Automatically modulate walk speed slower uphill and slightly brisker downhill",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_live_param_changed,
+    )
     anti_overstretch: bpy.props.BoolProperty(
         name="Anti-Overstretch Drop",
         description="Lower root slightly on tight outer turns to avoid leg IK popping",
         default=True,
+        update=_on_live_param_changed,
+    )
+    step_impact_weight: bpy.props.FloatProperty(
+        name="Step Impact Cushion",
+        description="Subtle pelvis weight absorption settle right after each foot contact",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_live_param_changed,
+    )
+    prevent_foot_collision: bpy.props.BoolProperty(
+        name="Foot Collision Guard",
+        description="Push swing feet apart laterally around tight turns so left/right feet never cross",
+        default=True,
+        update=_on_live_param_changed,
+    )
+    min_foot_separation: bpy.props.FloatProperty(
+        name="Min Foot Separation",
+        description="Minimum lateral clearance maintained between left and right feet",
+        default=0.13,
+        min=0.02,
+        max=1.0,
+        unit="LENGTH",
         update=_on_live_param_changed,
     )
     head_look_into_turns: bpy.props.BoolProperty(
@@ -526,6 +596,15 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
             ("TERRAIN_MESH", "Snap to Ground Mesh", "Raycast planted feet onto Ground Mesh"),
         ],
         default="CURVE_Z",
+        update=_on_live_param_changed,
+    )
+    terrain_foot_conform: bpy.props.FloatProperty(
+        name="Terrain Foot Conform",
+        description="Align planted foot sole orientation to terrain surface normal slopes",
+        default=1.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
         update=_on_live_param_changed,
     )
 
@@ -701,6 +780,24 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         description="Name of the crowd this setup belongs to",
         default="",
     )
+    sync_crowd_live: bpy.props.BoolProperty(
+        name="Sync Crowd Live",
+        description="Propagate live gait and path updates to crowd siblings in real time",
+        default=True,
+    )
+
+    use_nla_layer: bpy.props.BoolProperty(
+        name="Push to NLA Layer",
+        description="Keep solved walk in an NLA FootWork_Base track so additive acting layers stack non-destructively",
+        default=False,
+        update=_on_live_param_changed,
+    )
+    acting_action: bpy.props.PointerProperty(
+        name="Additive Acting Layer",
+        type=bpy.types.Action,
+        description="Optional additive animation clip layered on top of FootWork_Base NLA track",
+        update=_on_live_param_changed,
+    )
 
     live_update: bpy.props.BoolProperty(
         name="Live Path Update",
@@ -718,6 +815,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
     last_step_count: bpy.props.IntProperty(name="Step Count", default=0)
     last_max_slide_mm: bpy.props.FloatProperty(name="Max Slide (mm)", default=0.0)
     last_solve_ms: bpy.props.FloatProperty(name="Solve Time (ms)", default=0.0)
+    last_backend_used: bpy.props.StringProperty(name="Solver Backend", default="Rust Native")
     status_message: bpy.props.StringProperty(
         name="Status",
         default="Select feet + root in Pose Mode and click Create Walk Path",

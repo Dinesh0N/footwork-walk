@@ -1,0 +1,62 @@
+name: Build Rust Native Core
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'rust/footwork_core/**'
+      - '.github/workflows/build-rust.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'rust/footwork_core/**'
+  workflow_dispatch:
+
+jobs:
+  build-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target-name: linux-x86_64
+            bin-path: rust/footwork_core/target/release/libfootwork_core.so
+          - os: windows-latest
+            target-name: windows-x86_64
+            bin-path: rust/footwork_core/target/release/footwork_core.dll
+          - os: macos-latest
+            target-name: macos-arm64
+            bin-path: rust/footwork_core/target/release/libfootwork_core.dylib
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/footwork_core/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/footwork_core/Cargo.lock') }}
+
+      - name: Run Rust unit tests (--release)
+        working-directory: rust/footwork_core
+        run: cargo test --release
+
+      - name: Build release cdylib
+        working-directory: rust/footwork_core
+        run: cargo build --release
+
+      - name: Upload native library artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: footwork_core-${{ matrix.target-name }}
+          path: ${{ matrix.bin-path }}
+          if-no-files-found: error

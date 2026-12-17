@@ -10,6 +10,14 @@ import bpy
 from mathutils import Vector
 
 
+_FWD_AXIS_CACHE: dict[tuple, Vector] = {}
+
+
+def clear_caches() -> None:
+    """Clear cached per-rig static topology detections."""
+    _FWD_AXIS_CACHE.clear()
+
+
 _SIDE_L_RE = re.compile(r"(?:^|[._-])(l|left)(?:[._-]\d+)?$", re.IGNORECASE)
 _SIDE_R_RE = re.compile(r"(?:^|[._-])(r|right)(?:[._-]\d+)?$", re.IGNORECASE)
 _CAMEL_L_RE = re.compile(r"(?:Left|left)(?:[A-Z_.]|$)")
@@ -286,6 +294,16 @@ def detect_forward_axis_armature(
     if forward_enum in FORWARD_ENUM_MAP:
         return FORWARD_ENUM_MAP[forward_enum].copy()
 
+    cache_key = (
+        arm_obj.name,
+        len(arm_obj.data.bones),
+        root_pb.name if root_pb is not None else "",
+        tuple(pb.name for pb in foot_pbs),
+    )
+    cached_fwd = _FWD_AXIS_CACHE.get(cache_key)
+    if cached_fwd is not None:
+        return cached_fwd.copy()
+
     score = Vector((0.0, 0.0, 0.0))
 
     # 1. Inspect IK chains and pole targets pointing to selected feet
@@ -352,11 +370,16 @@ def detect_forward_axis_armature(
 
     # Snap to nearest cardinal Armature XY axis if clear, else default -Y
     if score.length < 0.1:
-        return Vector((0.0, -1.0, 0.0))
+        res = Vector((0.0, -1.0, 0.0))
+    elif abs(score.y) >= abs(score.x):
+        res = Vector((0.0, 1.0 if score.y > 0.0 else -1.0, 0.0))
+    else:
+        res = Vector((1.0 if score.x > 0.0 else -1.0, 0.0, 0.0))
 
-    if abs(score.y) >= abs(score.x):
-        return Vector((0.0, 1.0 if score.y > 0.0 else -1.0, 0.0))
-    return Vector((1.0 if score.x > 0.0 else -1.0, 0.0, 0.0))
+    if len(_FWD_AXIS_CACHE) > 128:
+        _FWD_AXIS_CACHE.clear()
+    _FWD_AXIS_CACHE[cache_key] = res.copy()
+    return res
 
 
 def classify_pose_selection(

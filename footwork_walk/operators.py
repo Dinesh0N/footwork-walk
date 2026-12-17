@@ -11,6 +11,7 @@ from . import (
     crowd,
     curve_sampler,
     footwork_solver,
+    library_rigs,
     live_handlers,
     path_draw,
     procedural_gait,
@@ -20,17 +21,31 @@ from . import (
 )
 
 
-def _resolve_target_armature(context: bpy.types.Context) -> bpy.types.Object | None:
+def _is_rig_or_linked_instance(obj: bpy.types.Object | None) -> bool:
+    if obj is None:
+        return False
+    if obj.type == "ARMATURE":
+        return True
+    if obj.type == "EMPTY" and getattr(obj, "instance_type", "") == "COLLECTION":
+        return library_rigs.find_armature_in_linked_instance(obj) is not None
+    return False
+
+
+def _resolve_rig_candidate(context: bpy.types.Context) -> bpy.types.Object | None:
     obj = context.active_object
-    if obj is not None and obj.type == "ARMATURE":
+    if _is_rig_or_linked_instance(obj):
         return obj
     for ob in getattr(context, "selected_objects", ()):
-        if ob.type == "ARMATURE":
+        if _is_rig_or_linked_instance(ob):
             return ob
     setup = properties.get_active_setup(context.scene)
     if setup is not None and setup.armature_object is not None:
         return setup.armature_object
     return None
+
+
+def _resolve_target_armature(context: bpy.types.Context) -> bpy.types.Object | None:
+    return _resolve_rig_candidate(context)
 
 
 def _populate_feet_collection(setup, foot_pbs: list[bpy.types.PoseBone]) -> None:
@@ -87,7 +102,14 @@ def _action_has_animation(action: bpy.types.Action | None, arm_obj: bpy.types.Ob
     bag = compat.get_channelbag(action, slot)
     if bag is None:
         return False
-    return any(len(fc.keyframe_points) >= 2 for fc in bag.fcurves)
+    for fc in bag.fcurves:
+        kps = fc.keyframe_points
+        if len(kps) < 2:
+            continue
+        ys = [float(kp.co[1]) for kp in kps]
+        if (max(ys) - min(ys)) > 1e-5:
+            return True
+    return False
 
 
 class FOOTWORK_OT_quick_walk_path(bpy.types.Operator):
@@ -103,9 +125,17 @@ class FOOTWORK_OT_quick_walk_path(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         scene = context.scene
-        arm_obj = _resolve_target_armature(context)
+        sel_curves = [
+            ob for ob in getattr(context, "selected_objects", ()) if ob.type == "CURVE"
+        ]
+        cand = _resolve_rig_candidate(context)
+        if cand is None:
+            self.report({"ERROR"}, "Select an Armature, Linked Rig Instance, or Pose Bones first.")
+            return {"CANCELLED"}
+
+        arm_obj = library_rigs.ensure_editable_armature(context, cand)
         if arm_obj is None:
-            self.report({"ERROR"}, "Select an Armature or Pose Bones first.")
+            self.report({"ERROR"}, "Could not create an editable Library Override for this rig.")
             return {"CANCELLED"}
 
         # If user selected a Rigify Meta-Rig, generate the Rigify rig automatically
@@ -118,69 +148,63 @@ class FOOTWORK_OT_quick_walk_path(bpy.types.Operator):
 
         state = scene.footwork_state
         is_new_setup = all(s.armature_object != arm_obj for s in state.setups)
-        setup = properties.find_or_create_setup(scene, arm_obj)
-
-        # If user selected a Curve object alongside the Armature, attach it
-        sel_curves = [
-            ob for ob in getattr(context, "selected_objects", ()) if ob.type == "CURVE"
-        ]
-        if len(sel_curves) == 1:
-            setup.path_object = sel_curves[0]
-
-        # Classify Pose Mode selection if >= 2 bones are selected
-        if context.mode == "POSE" and context.active_object == arm_obj:
-            sel_pbs = list(context.selected_pose_bones or [])
-            if len(sel_pbs) >= 2:
-                root_pb, foot_pbs, err = rig_analyzer.classify_pose_selection(
-                    arm_obj, sel_pbs, context.active_pose_bone
-                )
-                if err:
-                    self.report({"ERROR"}, err)
-                    return {"CANCELLED"}
-                setup.root_bone = root_pb.name
-                _populate_feet_collection(setup, foot_pbs)
-                if not setup.pelvis_bone or setup.pelvis_bone not in arm_obj.pose.bones:
-                    det = rig_analyzer.auto_detect_rig_controls(arm_obj)
-                    if det.get("pelvis") is not None and det["pelvis"] != root_pb:
-                        setup.pelvis_bone = det["pelvis"].name
-
-        # Fallback to structural auto-detection when controls aren't configured yet
-        if not setup.root_bone or len(setup.foot_bones) == 0:
-            det = rig_analyzer.auto_detect_rig_controls(arm_obj)
-            if det["root"] is None or not det["feet"]:
-                self.report(
-                    {"ERROR"},
-                    "Select the IK feet + root control in Pose Mode, then click Create Walk Path.",
-                )
-                return {"CANCELLED"}
-            setup.root_bone = det["root"].name
-            if det.get("pelvis") is not None and det["pelvis"] != det["root"]:
-                setup.pelvis_bone = det["pelvis"].name
-            _populate_feet_collection(setup, det["feet"])
-
-        if rig_analyzer.is_rigify_rig(arm_obj) and not setup.pelvis_bone:
-            if "torso" in arm_obj.pose.bones:
-                setup.pelvis_bone = "torso"
-
-        if is_new_setup:
-            _auto_fit_gait_scale(arm_obj, setup)
-
-        # Preserve any existing animated action on the rig as source_action
-        ad = arm_obj.animation_data
-        if ad is not None and ad.action is not None and ad.action != setup.solved_action:
-            if _action_has_animation(ad.action, arm_obj):
-                setup.source_action = ad.action
-
-        # If still no animated source walk exists, generate a procedural gait cycle
-        if not _action_has_animation(setup.source_action, arm_obj):
-            live_handlers._IS_SOLVING = True
-            try:
-                procedural_gait.generate_procedural_walk_action(scene, arm_obj, setup)
-            finally:
-                live_handlers._IS_SOLVING = False
-
+        live_handlers.push_suppress()
         live_handlers._IS_SOLVING = True
         try:
+            setup = properties.find_or_create_setup(scene, arm_obj)
+
+            # If user selected a Curve object alongside the Rig, attach it
+            if len(sel_curves) == 1:
+                setup.path_object = sel_curves[0]
+
+            # Classify Pose Mode selection if >= 2 bones are selected
+            if context.mode == "POSE" and context.active_object == arm_obj:
+                sel_pbs = list(context.selected_pose_bones or [])
+                if len(sel_pbs) >= 2:
+                    root_pb, foot_pbs, err = rig_analyzer.classify_pose_selection(
+                        arm_obj, sel_pbs, context.active_pose_bone
+                    )
+                    if err:
+                        self.report({"ERROR"}, err)
+                        return {"CANCELLED"}
+                    setup.root_bone = root_pb.name
+                    _populate_feet_collection(setup, foot_pbs)
+                    if not setup.pelvis_bone or setup.pelvis_bone not in arm_obj.pose.bones:
+                        det = rig_analyzer.auto_detect_rig_controls(arm_obj)
+                        if det.get("pelvis") is not None and det["pelvis"] != root_pb:
+                            setup.pelvis_bone = det["pelvis"].name
+
+            # Fallback to structural auto-detection when controls aren't configured yet
+            if not setup.root_bone or len(setup.foot_bones) == 0:
+                det = rig_analyzer.auto_detect_rig_controls(arm_obj)
+                if det["root"] is None or not det["feet"]:
+                    self.report(
+                        {"ERROR"},
+                        "Select the IK feet + root control in Pose Mode, then click Create Walk Path.",
+                    )
+                    return {"CANCELLED"}
+                setup.root_bone = det["root"].name
+                if det.get("pelvis") is not None and det["pelvis"] != det["root"]:
+                    setup.pelvis_bone = det["pelvis"].name
+                _populate_feet_collection(setup, det["feet"])
+
+            if rig_analyzer.is_rigify_rig(arm_obj) and not setup.pelvis_bone:
+                if "torso" in arm_obj.pose.bones:
+                    setup.pelvis_bone = "torso"
+
+            if is_new_setup:
+                _auto_fit_gait_scale(arm_obj, setup)
+
+            # Preserve any existing animated action on the rig as source_action
+            ad = arm_obj.animation_data
+            if ad is not None and ad.action is not None and ad.action != setup.solved_action:
+                if _action_has_animation(ad.action, arm_obj):
+                    setup.source_action = ad.action
+
+            # If still no animated source walk exists, generate a procedural gait cycle
+            if not _action_has_animation(setup.source_action, arm_obj):
+                procedural_gait.generate_procedural_walk_action(scene, arm_obj, setup)
+
             analysis = footwork_solver.analyze_source_cycle(
                 scene, setup, force_reanalyze=True
             )
@@ -228,6 +252,7 @@ class FOOTWORK_OT_quick_walk_path(bpy.types.Operator):
             return {"CANCELLED"}
         finally:
             live_handlers._IS_SOLVING = False
+            live_handlers.pop_suppress()
 
         self.report(
             {"INFO"},
@@ -286,8 +311,12 @@ class FOOTWORK_OT_auto_detect_rig(bpy.types.Operator):
         return _resolve_target_armature(context) is not None
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        arm_obj = _resolve_target_armature(context)
+        cand = _resolve_rig_candidate(context)
+        if cand is None:
+            return {"CANCELLED"}
+        arm_obj = library_rigs.ensure_editable_armature(context, cand)
         if arm_obj is None:
+            self.report({"ERROR"}, "Could not create an editable Library Override for this rig.")
             return {"CANCELLED"}
 
         det = rig_analyzer.auto_detect_rig_controls(arm_obj)
@@ -594,7 +623,21 @@ class FOOTWORK_OT_restore_original(bpy.types.Operator):
         arm_obj = setup.armature_object
         live_handlers._IS_SOLVING = True
         try:
-            compat.assign_action_to_object(arm_obj, setup.source_action)
+            src_act = setup.source_action
+            if (
+                src_act.get("_fw_fcurves_dirty")
+                and getattr(src_act, "library", None) is None
+                and src_act.name.startswith("FW_SrcWalk_")
+            ):
+                procedural_gait.generate_procedural_walk_action(
+                    context.scene,
+                    arm_obj,
+                    setup,
+                    action_name=src_act.name,
+                    assign_as_source=False,
+                    write_action_fcurves=True,
+                )
+            compat.assign_action_to_object(arm_obj, src_act)
             setup.live_update = False
             footwork_solver._OVERLAY_CACHE.pop(arm_obj.name, None)
             footwork_solver._MARKER_CACHE.pop(arm_obj.name, None)
@@ -943,6 +986,371 @@ class FOOTWORK_OT_update_all_setups(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _resolve_curve_and_setup(context: bpy.types.Context):
+    setup = properties.get_active_setup(context.scene)
+    if setup is not None and setup.path_object is not None and setup.path_object.type == "CURVE":
+        return setup.path_object, setup
+    obj = context.active_object
+    if obj is not None and obj.type == "CURVE":
+        for s in context.scene.footwork_state.setups:
+            if s.path_object == obj:
+                return obj, s
+        return obj, setup
+    return None, setup
+
+
+def _resolve_after_curve_edit(scene: bpy.types.Scene, setup, curve_obj: bpy.types.Object) -> None:
+    if (
+        setup is not None
+        and setup.path_object == curve_obj
+        and setup.armature_object is not None
+        and setup.source_action is not None
+    ):
+        live_handlers.push_suppress()
+        try:
+            footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
+            live_handlers.record_setup_signatures(setup)
+        finally:
+            live_handlers.pop_suppress()
+
+
+class FOOTWORK_OT_make_override_and_walk(bpy.types.Operator):
+    """Create an editable Library Override from a linked rig/instance and set up FootWork walk."""
+
+    bl_idname = "footwork.make_override_and_walk"
+    bl_label = "Make Library Override & Walk"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        target = _resolve_rig_candidate(context)
+        if target is None:
+            self.report({"ERROR"}, "Select a linked rig, collection instance, or armature.")
+            return {"CANCELLED"}
+
+        arm_obj = library_rigs.ensure_editable_armature(context, target)
+        if arm_obj is None:
+            self.report({"ERROR"}, f"Could not create an editable Library Override from '{target.name}'.")
+            return {"CANCELLED"}
+
+        vl_objs = context.view_layer.objects
+        for ob in list(getattr(context, "selected_objects", ())):
+            if ob.name in vl_objs:
+                ob.select_set(False)
+        if arm_obj.name in vl_objs:
+            arm_obj.select_set(True)
+            vl_objs.active = arm_obj
+
+        existing = None
+        for idx, s in enumerate(context.scene.footwork_state.setups):
+            if s.armature_object == arm_obj:
+                existing = (idx, s)
+                break
+
+        if existing is not None and existing[1].path_object is not None:
+            idx, setup = existing
+            context.scene.footwork_state.active_setup_index = idx
+            live_handlers.push_suppress()
+            try:
+                footwork_solver.solve_walk_on_path(context.scene, setup, force_reanalyze=False)
+                live_handlers.record_setup_signatures(setup)
+            finally:
+                live_handlers.pop_suppress()
+            self.report({"INFO"}, f"Override ready: solved walk for '{arm_obj.name}'.")
+            return {"FINISHED"}
+
+        res = bpy.ops.footwork.quick_walk_path()
+        if "FINISHED" in res:
+            self.report({"INFO"}, f"Override ready: created walk path for '{arm_obj.name}'.")
+        return res
+
+
+class FOOTWORK_OT_push_to_nla(bpy.types.Operator):
+    """Assign the solved FootWork action onto a 'FootWork_Base' NLA strip for additive acting layers."""
+
+    bl_idname = "footwork.push_to_nla"
+    bl_label = "Push Walk to NLA Strip"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None:
+            self.report({"ERROR"}, "No active FootWork character setup selected.")
+            return {"CANCELLED"}
+        if setup.path_object is None or setup.source_action is None:
+            self.report({"ERROR"}, "Setup needs both a walk path and a source walk action.")
+            return {"CANCELLED"}
+
+        live_handlers.push_suppress()
+        try:
+            setup.use_nla_layer = True
+            footwork_solver.solve_walk_on_path(context.scene, setup, force_reanalyze=False)
+            live_handlers.record_setup_signatures(setup)
+        except Exception as exc:
+            self.report({"ERROR"}, f"Push to NLA failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            live_handlers.pop_suppress()
+
+        self.report(
+            {"INFO"},
+            f"Pushed '{setup.armature_object.name}' walk onto NLA track 'FootWork_Base'.",
+        )
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_reverse_path(bpy.types.Operator):
+    """Reverse the walk path spline direction and re-solve the character walk."""
+
+    bl_idname = "footwork.reverse_path"
+    bl_label = "Reverse Walk Path"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        curve_obj, setup = _resolve_curve_and_setup(context)
+        if curve_obj is None or not curve_obj.data.splines:
+            self.report({"ERROR"}, "No walk path curve found.")
+            return {"CANCELLED"}
+
+        restore_edit = getattr(curve_obj, "mode", "OBJECT") == "EDIT"
+        if restore_edit:
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+        try:
+            for spline in curve_obj.data.splines:
+                if spline.type == "BEZIER":
+                    bps = spline.bezier_points
+                    snap = [
+                        (
+                            bp.co.copy(),
+                            bp.handle_left.copy(),
+                            bp.handle_right.copy(),
+                            bp.handle_left_type,
+                            bp.handle_right_type,
+                            float(bp.tilt),
+                            float(bp.radius),
+                        )
+                        for bp in bps
+                    ]
+                    rev = list(reversed(snap))
+                    for bp in bps:
+                        bp.handle_left_type = "FREE"
+                        bp.handle_right_type = "FREE"
+                    for bp, (co, hl, hr, _hl_t, _hr_t, tilt, rad) in zip(bps, rev):
+                        bp.co = co
+                        bp.handle_left = hr
+                        bp.handle_right = hl
+                        bp.tilt = tilt
+                        bp.radius = rad
+                    for bp, (_co, _hl, _hr, hl_t, hr_t, _tilt, _rad) in zip(bps, rev):
+                        bp.handle_left_type = hr_t
+                        bp.handle_right_type = hl_t
+                else:
+                    pts = spline.points
+                    snap = [
+                        (pt.co.copy(), float(pt.tilt), float(pt.radius), float(pt.weight))
+                        for pt in pts
+                    ]
+                    for pt, (co, tilt, rad, weight) in zip(pts, reversed(snap)):
+                        pt.co = co
+                        pt.tilt = tilt
+                        pt.radius = rad
+                        pt.weight = weight
+
+            curve_obj.data.update_tag()
+            _resolve_after_curve_edit(context.scene, setup, curve_obj)
+        finally:
+            if restore_edit and curve_obj.name in context.view_layer.objects:
+                context.view_layer.objects.active = curve_obj
+                bpy.ops.object.mode_set(mode="EDIT")
+
+        self.report({"INFO"}, f"Reversed curve '{curve_obj.name}'.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_snap_path_to_ground(bpy.types.Operator):
+    """Project all control points of the walk path onto the terrain mesh (or ground level)."""
+
+    bl_idname = "footwork.snap_path_to_ground"
+    bl_label = "Snap Path to Ground"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        curve_obj, setup = _resolve_curve_and_setup(context)
+        if curve_obj is None or not curve_obj.data.splines:
+            self.report({"ERROR"}, "No walk path curve found.")
+            return {"CANCELLED"}
+
+        restore_edit = getattr(curve_obj, "mode", "OBJECT") == "EDIT"
+        if restore_edit:
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+        try:
+            mw = curve_obj.matrix_world.copy()
+            mw_inv = mw.inverted()
+            ground_obj = (
+                setup.ground_object
+                if (setup is not None and setup.ground_object is not None and setup.ground_object.type == "MESH")
+                else None
+            )
+            eval_ground = None
+            gmw = None
+            gmw_inv = None
+            if ground_obj is not None:
+                dg = context.evaluated_depsgraph_get()
+                eval_ground = ground_obj.evaluated_get(dg)
+                gmw = eval_ground.matrix_world.copy()
+                gmw_inv = gmw.inverted()
+            fallback_z = float(getattr(setup, "ground_level", 0.0)) if setup is not None else 0.0
+
+            def _project_local(local_co: Vector) -> Vector:
+                w_pt = mw @ local_co
+                if eval_ground is not None:
+                    ray_orig_w = Vector((w_pt.x, w_pt.y, w_pt.z + 50.0))
+                    ray_end_w = Vector((w_pt.x, w_pt.y, w_pt.z - 150.0))
+                    ray_orig_l = gmw_inv @ ray_orig_w
+                    ray_vec_l = (gmw_inv @ ray_end_w) - ray_orig_l
+                    ray_len = ray_vec_l.length
+                    if ray_len > 1e-8:
+                        ok, hit_loc, _hit_n, _fi = eval_ground.ray_cast(
+                            ray_orig_l, ray_vec_l / ray_len, distance=ray_len
+                        )
+                        if ok:
+                            w_hit = gmw @ hit_loc
+                            return mw_inv @ w_hit
+                w_flat = Vector((w_pt.x, w_pt.y, fallback_z))
+                return mw_inv @ w_flat
+
+            snapped = 0
+            for spline in curve_obj.data.splines:
+                if spline.type == "BEZIER":
+                    bps = spline.bezier_points
+                    types = [(bp.handle_left_type, bp.handle_right_type) for bp in bps]
+                    for bp in bps:
+                        bp.handle_left_type = "FREE"
+                        bp.handle_right_type = "FREE"
+                    for bp in bps:
+                        old_co = bp.co.copy()
+                        new_co = _project_local(old_co)
+                        delta = new_co - old_co
+                        bp.co = new_co
+                        bp.handle_left = bp.handle_left + delta
+                        bp.handle_right = bp.handle_right + delta
+                        snapped += 1
+                    for bp, (hl_t, hr_t) in zip(bps, types):
+                        bp.handle_left_type = hl_t
+                        bp.handle_right_type = hr_t
+                else:
+                    for pt in spline.points:
+                        old_co = Vector((pt.co.x, pt.co.y, pt.co.z))
+                        new_co = _project_local(old_co)
+                        pt.co = (new_co.x, new_co.y, new_co.z, pt.co.w)
+                        snapped += 1
+
+            curve_obj.data.update_tag()
+            _resolve_after_curve_edit(context.scene, setup, curve_obj)
+        finally:
+            if restore_edit and curve_obj.name in context.view_layer.objects:
+                context.view_layer.objects.active = curve_obj
+                bpy.ops.object.mode_set(mode="EDIT")
+
+        self.report({"INFO"}, f"Snapped {snapped} control point(s) on '{curve_obj.name}'.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_smooth_path(bpy.types.Operator):
+    """Smooth the walk path control points using the native Rust smoother."""
+
+    bl_idname = "footwork.smooth_path"
+    bl_label = "Smooth Walk Path"
+    bl_options = {"REGISTER", "UNDO"}
+
+    iterations: bpy.props.IntProperty(
+        name="Iterations",
+        default=2,
+        min=1,
+        max=10,
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        curve_obj, setup = _resolve_curve_and_setup(context)
+        if curve_obj is None or not curve_obj.data.splines:
+            self.report({"ERROR"}, "No walk path curve found.")
+            return {"CANCELLED"}
+
+        restore_edit = getattr(curve_obj, "mode", "OBJECT") == "EDIT"
+        if restore_edit:
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+        try:
+            smoothed_count = 0
+            for spline in curve_obj.data.splines:
+                if spline.type == "BEZIER":
+                    bps = spline.bezier_points
+                    n = len(bps)
+                    if n < 3:
+                        continue
+                    coords = [bp.co.copy() for bp in bps]
+                    if spline.use_cyclic_u:
+                        new_coords = [c.copy() for c in coords]
+                        for _ in range(self.iterations):
+                            nxt = []
+                            for i in range(n):
+                                nxt.append(
+                                    0.25 * new_coords[(i - 1) % n]
+                                    + 0.5 * new_coords[i]
+                                    + 0.25 * new_coords[(i + 1) % n]
+                                )
+                            new_coords = nxt
+                    else:
+                        new_coords = path_draw.smooth_points_3d(coords, iterations=self.iterations)
+
+                    types = [(bp.handle_left_type, bp.handle_right_type) for bp in bps]
+                    for bp in bps:
+                        bp.handle_left_type = "FREE"
+                        bp.handle_right_type = "FREE"
+                    for bp, nc in zip(bps, new_coords):
+                        delta = nc - bp.co
+                        bp.co = nc
+                        bp.handle_left = bp.handle_left + delta
+                        bp.handle_right = bp.handle_right + delta
+                        smoothed_count += 1
+                    for bp, (hl_t, hr_t) in zip(bps, types):
+                        bp.handle_left_type = hl_t
+                        bp.handle_right_type = hr_t
+                else:
+                    pts = spline.points
+                    n = len(pts)
+                    if n < 3:
+                        continue
+                    coords = [Vector((pt.co.x, pt.co.y, pt.co.z)) for pt in pts]
+                    if spline.use_cyclic_u:
+                        new_coords = [c.copy() for c in coords]
+                        for _ in range(self.iterations):
+                            nxt = []
+                            for i in range(n):
+                                nxt.append(
+                                    0.25 * new_coords[(i - 1) % n]
+                                    + 0.5 * new_coords[i]
+                                    + 0.25 * new_coords[(i + 1) % n]
+                                )
+                            new_coords = nxt
+                    else:
+                        new_coords = path_draw.smooth_points_3d(coords, iterations=self.iterations)
+                    for pt, nc in zip(pts, new_coords):
+                        pt.co = (nc.x, nc.y, nc.z, pt.co.w)
+                        smoothed_count += 1
+
+            curve_obj.data.update_tag()
+            _resolve_after_curve_edit(context.scene, setup, curve_obj)
+        finally:
+            if restore_edit and curve_obj.name in context.view_layer.objects:
+                context.view_layer.objects.active = curve_obj
+                bpy.ops.object.mode_set(mode="EDIT")
+
+        self.report({"INFO"}, f"Smoothed {smoothed_count} control point(s) on '{curve_obj.name}'.")
+        return {"FINISHED"}
+
+
 CLASSES = (
     FOOTWORK_OT_quick_walk_path,
     FOOTWORK_OT_assign_from_selection,
@@ -961,5 +1369,10 @@ CLASSES = (
     FOOTWORK_OT_move_path_event,
     FOOTWORK_OT_create_crowd,
     FOOTWORK_OT_update_all_setups,
+    FOOTWORK_OT_make_override_and_walk,
+    FOOTWORK_OT_push_to_nla,
+    FOOTWORK_OT_reverse_path,
+    FOOTWORK_OT_snap_path_to_ground,
+    FOOTWORK_OT_smooth_path,
     path_draw.FOOTWORK_OT_draw_walk_path,
 )
