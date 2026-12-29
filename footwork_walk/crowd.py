@@ -66,9 +66,10 @@ def duplicate_rig_hierarchy(
 
     rig_objs = {src_arm}
     changed = True
+    vl_objs = list(context.view_layer.objects)
     while changed:
         changed = False
-        for ob in scene.objects:
+        for ob in vl_objs:
             if ob in rig_objs:
                 continue
             if ob.parent in rig_objs:
@@ -134,7 +135,8 @@ def create_crowd(
         raise ValueError("Create a Walk Path for the character first.")
 
     count = max(2, int(count))
-    sampler = curve_sampler.CurveArcLengthSampler(path_obj, samples_per_segment=64)
+    samples_per_seg = footwork_solver._get_samples_per_segment()
+    sampler = curve_sampler.CurveArcLengthSampler(path_obj, samples_per_segment=samples_per_seg)
     path_len = sampler.total_length
     stop_at_end = bool(leader_setup.stop_at_end) and (not sampler.cyclic)
 
@@ -195,6 +197,7 @@ def create_crowd(
         for i, s in enumerate(setups):
             s.crowd_group = group_name
             if i >= 1:
+                s.variation_seed = (int(seed) + i * 17) % 10001
                 if random_phase:
                     s.phase_offset = (
                         base_phase + (float(i) / float(count)) + rng.uniform(-0.10, 0.10)
@@ -206,7 +209,7 @@ def create_crowd(
 
         for s in setups:
             footwork_solver.solve_walk_on_path(scene, s, force_reanalyze=False)
-            live_handlers.record_setup_signatures(s)
+            live_handlers.record_setup_signatures(s, scene=scene)
 
         # Keep leader selected as active setup & restore active armature
         state = scene.footwork_state
@@ -216,7 +219,7 @@ def create_crowd(
                 break
         if context.active_object is not None and context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
-        for ob in scene.objects:
+        for ob in context.view_layer.objects:
             ob.select_set(ob == src_arm)
         context.view_layer.objects.active = src_arm
         if saved_mode == "POSE" and saved_active == src_arm:

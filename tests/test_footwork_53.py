@@ -1812,6 +1812,236 @@ def test_s_adaptive_slope_impact_weight_and_foot_collision_guard():
     print("  PASS: Test S")
 
 
+def test_t_all_inputs_realtime_live_and_new_biomechanics():
+    print("[Test T] All Inputs Real-Time Live, New Biomechanics, Bug A/B Fixes, FIT_RANGE Pause & Range Watch...")
+    scene = reset_scene()
+    scene.frame_start = 1
+    scene.frame_end = 96
+    res = bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN")
+    assert res == {"FINISHED"}, f"create_demo_rig failed: {res}"
+    arm = bpy.context.active_object
+    setup = scene.footwork_state.setups[scene.footwork_state.active_setup_index]
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    setup.live_update = True
+
+    def _eval_bone_world(bone_name: str, frame: int):
+        scene.frame_set(frame)
+        dg = bpy.context.evaluated_depsgraph_get()
+        ea = arm.evaluated_get(dg)
+        return (ea.matrix_world @ ea.pose.bones[bone_name].matrix).copy()
+
+    def _sample_torso_zs(f0: int, f1: int):
+        return [_eval_bone_world("torso", f).translation.z for f in range(f0, f1 + 1)]
+
+    # 1. crouch_offset live update (no update_walk_path call!)
+    z_base = _eval_bone_world("torso", 24).translation.z
+    setup.crouch_offset = -0.15
+    z_crouch = _eval_bone_world("torso", 24).translation.z
+    dz_crouch = z_base - z_crouch
+    assert dz_crouch > 0.08, f"crouch_offset=-0.15 did not lower torso live: dZ={dz_crouch:.4f}m"
+    setup.crouch_offset = 0.0
+
+    # 2. Bug A fix: hip_bob=0.0 & hip_sway=0.0 really eliminates bob oscillation
+    setup.hip_bob = 0.0
+    setup.hip_sway = 0.0
+    zs_nobob = _sample_torso_zs(12, 60)
+    bob_span = max(zs_nobob) - min(zs_nobob)
+    assert bob_span < 0.012, f"Bug A fix failed: hip_bob=0 still oscillates {bob_span:.4f}m"
+    setup.hip_bob = 0.03
+    setup.hip_sway = 0.025
+
+    # 3. Bug B fix: torso_lean_deg works in non-walk presets (e.g. BIPED_RUN)
+    setup.gait_preset = "BIPED_RUN"
+    setup.torso_lean_deg = -5.0
+    m_lean_neg = _eval_bone_world("torso", 20)
+    fwd_neg = (m_lean_neg.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+    setup.torso_lean_deg = 22.0
+    m_lean_pos = _eval_bone_world("torso", 20)
+    fwd_pos = (m_lean_pos.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+    lean_delta_deg = math.degrees(fwd_neg.angle(fwd_pos))
+    assert lean_delta_deg > 12.0, f"Bug B fix failed: lean delta in BIPED_RUN was only {lean_delta_deg:.1f}deg"
+    setup.gait_preset = "BIPED_WALK"
+    setup.torso_lean_deg = 2.5
+
+    # 4. elbow_bend_deg live update + arm_mode KEEP resets orphaned FK arm bones
+    setup.rigify_arm_mode = "FK_SWING"
+    setup.elbow_bend_deg = 0.0
+    m_fa0 = _eval_bone_world("forearm_fk.L", 20)
+    d_fa0 = (m_fa0.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+    setup.elbow_bend_deg = 50.0
+    m_fa1 = _eval_bone_world("forearm_fk.L", 20)
+    d_fa1 = (m_fa1.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+    elbow_delta_deg = math.degrees(d_fa0.angle(d_fa1))
+    assert elbow_delta_deg > 25.0, f"elbow_bend_deg=50 did not bend forearm live: {elbow_delta_deg:.1f}deg"
+    setup.elbow_bend_deg = 0.0
+
+    # Switch to KEEP -> orphaned FK arm bones reset to identity basis
+    setup.rigify_arm_mode = "KEEP"
+    scene.frame_set(20)
+    dg = bpy.context.evaluated_depsgraph_get()
+    ea = arm.evaluated_get(dg)
+    ua_q = ea.pose.bones["upper_arm_fk.L"].matrix_basis.to_quaternion()
+    fa_q = ea.pose.bones["forearm_fk.L"].matrix_basis.to_quaternion()
+    assert abs(ua_q.angle) < 1e-3 and abs(fa_q.angle) < 1e-3, (
+        f"KEEP mode did not reset orphaned FK arm bones: ua={ua_q.angle:.4f}, fa={fa_q.angle:.4f}"
+    )
+    setup.rigify_arm_mode = "FK_SWING"
+
+    # 5. spine_twist_amount live update increases chest yaw swing
+    def _chest_yaw_span(twist_val: float) -> float:
+        setup.spine_twist_amount = twist_val
+        yaws = []
+        for f in range(10, 46):
+            m_c = _eval_bone_world("chest", f)
+            v = (m_c.to_3x3() @ Vector((1.0, 0.0, 0.0)))
+            yaws.append(math.atan2(v.y, v.x))
+        return max(yaws) - min(yaws)
+
+    yaw_zero = _chest_yaw_span(0.0)
+    yaw_high = _chest_yaw_span(2.0)
+    assert yaw_high > yaw_zero + 0.05, (
+        f"spine_twist_amount did not increase chest yaw swing: {yaw_zero:.4f} -> {yaw_high:.4f}rad"
+    )
+    setup.spine_twist_amount = 1.0
+
+    # 6. ground_offset live update shifts both planted foot and root Z
+    f_z0 = _eval_bone_world("foot_ik.L", 16).translation.z
+    r_z0 = _eval_bone_world("torso", 16).translation.z
+    setup.ground_offset = 0.25
+    f_z1 = _eval_bone_world("foot_ik.L", 16).translation.z
+    r_z1 = _eval_bone_world("torso", 16).translation.z
+    assert 0.22 <= (f_z1 - f_z0) <= 0.28 and 0.22 <= (r_z1 - r_z0) <= 0.28, (
+        f"ground_offset=0.25 mismatch: foot_dZ={f_z1-f_z0:.4f}, torso_dZ={r_z1-r_z0:.4f}"
+    )
+    setup.ground_offset = 0.0
+
+    # 7. organic_variation + variation_seed determinism and <1.0mm stance drift
+    setup.organic_variation = 0.8
+    setup.variation_seed = 7
+    drift_ov, _c, _p, _rp, _rr, fp_s7 = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    setup.variation_seed = 99
+    drift_ov2, _c2, _p2, _rp2, _rr2, fp_s99 = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    max_seed_diff = max(
+        (fp_s7["foot_ik.L"][i] - fp_s99["foot_ik.L"][i]).xy.length
+        for i in range(len(fp_s7["foot_ik.L"]))
+    )
+    assert max_seed_diff > 0.005, f"organic_variation seeds did not shift footsteps: {max_seed_diff:.4f}m"
+    assert drift_ov < 0.001 and drift_ov2 < 0.001, (
+        f"organic_variation stance drift too high: {drift_ov*1000:.4f}mm / {drift_ov2*1000:.4f}mm"
+    )
+    setup.organic_variation = 0.0
+
+    # 8. FIT_RANGE + PAUSE event bisection fix (character pauses AND reaches end of path)
+    bpy.ops.footwork.add_path_event(event_type="PAUSE", at_playhead=False)
+    ev = setup.path_events[-1]
+    ev.path_factor = 0.5
+    ev.pause_frames = 20
+    setup.timing_mode = "FIT_RANGE"
+    scene.frame_set(96)
+    dg = bpy.context.evaluated_depsgraph_get()
+    ea = arm.evaluated_get(dg)
+    end_root = (ea.matrix_world @ ea.pose.bones[setup.root_bone].matrix).translation.copy()
+    path_end_w = setup.path_object.matrix_world @ setup.path_object.data.splines[0].bezier_points[-1].co
+    end_dist_err = (end_root - path_end_w).xy.length
+    assert end_dist_err < 0.15, f"FIT_RANGE with pause did not reach path end: err={end_dist_err:.3f}m"
+
+    # Verify character actually holds still during some consecutive frames around middle
+    r_pts = [_eval_bone_world(setup.root_bone, f).translation.xy for f in range(1, 97)]
+    paused_frames = sum(1 for i in range(len(r_pts) - 1) if (r_pts[i + 1] - r_pts[i]).length < 0.002)
+    assert paused_frames >= 10, f"FIT_RANGE with pause did not pause (only {paused_frames} still frames)"
+    setup.path_events.clear()
+    setup.timing_mode = "STRIDE_MATCH"
+
+    # 9. Scene frame range change triggers live re-solve when use_scene_frame_range=True
+    setup.use_scene_frame_range = True
+    scene.frame_end = 150
+    bpy.context.view_layer.update()
+    solved_slot = compat.find_object_slot(setup.solved_action, arm)
+    solved_bag = compat.get_channelbag(setup.solved_action, solved_slot)
+    max_kf = max(kp.co[0] for fc in solved_bag.fcurves for kp in fc.keyframe_points)
+    assert max_kf >= 149.5, f"Live range watcher did not re-solve to frame 150 (max_kf={max_kf:.1f})"
+
+    print(
+        f"  Crouch={dz_crouch:.3f}m | Bob0Span={bob_span:.4f}m | RunLeanDelta={lean_delta_deg:.1f}deg | "
+        f"ElbowDelta={elbow_delta_deg:.1f}deg | TwistYaw={yaw_zero:.3f}->{yaw_high:.3f}rad | "
+        f"GroundOff={f_z1-f_z0:.3f}m | SeedDiff={max_seed_diff*1000:.1f}mm (Drift={drift_ov*1000:.4f}mm) | "
+        f"FitPauseFrames={paused_frames} EndErr={end_dist_err:.3f}m | RangeWatchMaxKF={max_kf:.0f}"
+    )
+    print("  PASS: Test T")
+
+
+def test_u_style_presets_path_presets_and_ux_operators():
+    print("[Test U] Style Presets, Reset Defaults, Path Presets, Subdivide, Loop, Fit Timeline, Select & Remove...")
+    scene = reset_scene()
+    scene.frame_start = 1
+    scene.frame_end = 120
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN") == {"FINISHED"}
+    arm = bpy.context.active_object
+    setup = scene.footwork_state.setups[scene.footwork_state.active_setup_index]
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+
+    # 1. All 6 walk style presets + reset
+    style_drifts = {}
+    for style in ("CASUAL", "ENERGETIC", "SNEAKY", "HEAVY", "STRUT", "RUN"):
+        assert bpy.ops.footwork.apply_style_preset(style=style) == {"FINISHED"}
+        d_m, _c, _p, _rp, _rr, _fp = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 120)
+        assert d_m < 0.0011, f"Style preset {style} stance drift too high: {d_m*1000:.4f}mm"
+        style_drifts[style] = d_m * 1000.0
+
+    assert bpy.ops.footwork.reset_gait_defaults() == {"FINISHED"}
+    assert abs(setup.crouch_offset) < 1e-5 and abs(setup.elbow_bend_deg) < 1e-5 and abs(setup.spine_twist_amount - 1.0) < 1e-5
+
+    # 2. All 6 path shape presets
+    path_lens = {}
+    for shp in ("LINE", "S_CURVE", "TURN_90", "U_TURN", "CIRCLE", "FIGURE_8"):
+        assert bpy.ops.footwork.apply_path_preset(shape=shp, scale=6.0) == {"FINISHED"}
+        assert setup.last_path_length_m > 4.0, f"Path preset {shp} too short: {setup.last_path_length_m:.2f}m"
+        path_lens[shp] = setup.last_path_length_m
+        if shp in ("CIRCLE", "FIGURE_8"):
+            assert setup.path_object.data.splines[0].use_cyclic_u, f"Preset {shp} should be cyclic"
+
+    # 3. Subdivide path preserves curve length while doubling segment count
+    assert bpy.ops.footwork.apply_path_preset(shape="S_CURVE", scale=6.0) == {"FINISHED"}
+    n_pts_before = len(setup.path_object.data.splines[0].bezier_points)
+    len_before = setup.last_path_length_m
+    assert bpy.ops.footwork.subdivide_path() == {"FINISHED"}
+    n_pts_after = len(setup.path_object.data.splines[0].bezier_points)
+    len_after = setup.last_path_length_m
+    assert n_pts_after == 2 * n_pts_before - 1, f"Expected {2*n_pts_before-1} pts after subdivide, got {n_pts_after}"
+    assert abs(len_after - len_before) / max(0.01, len_before) < 0.02, (
+        f"Subdivide altered path length too much: {len_before:.3f} -> {len_after:.3f}m"
+    )
+
+    # 4. Toggle cyclic loop
+    assert not setup.path_object.data.splines[0].use_cyclic_u
+    assert bpy.ops.footwork.toggle_cyclic_path() == {"FINISHED"}
+    assert setup.path_object.data.splines[0].use_cyclic_u
+    assert bpy.ops.footwork.toggle_cyclic_path() == {"FINISHED"}
+    assert not setup.path_object.data.splines[0].use_cyclic_u
+
+    # 5. Fit timeline to path
+    scene.frame_end = 40
+    assert bpy.ops.footwork.fit_timeline_to_path() == {"FINISHED"}
+    assert scene.frame_end > 60, f"fit_timeline_to_path did not expand frame_end: {scene.frame_end}"
+
+    # 6. Select target (PATH & RIG) and remove setup
+    assert bpy.ops.footwork.select_setup_target(target="PATH") == {"FINISHED"}
+    assert bpy.context.active_object == setup.path_object
+    assert bpy.ops.footwork.select_setup_target(target="RIG") == {"FINISHED"}
+    assert bpy.context.active_object == arm and bpy.context.mode == "POSE"
+
+    assert len(scene.footwork_state.setups) == 1
+    assert bpy.ops.footwork.remove_setup() == {"FINISHED"}
+    assert len(scene.footwork_state.setups) == 0
+
+    max_sd = max(style_drifts.values())
+    print(
+        f"  MaxStyleDrift={max_sd:.4f}mm | PathLens={{{', '.join(f'{k}:{v:.2f}m' for k,v in path_lens.items())}}} | "
+        f"Subdiv={n_pts_before}->{n_pts_after}pts ({len_before:.2f}->{len_after:.2f}m) | FitEnd={scene.frame_end}"
+    )
+    print("  PASS: Test U")
+
+
 if __name__ == "__main__":
     test_lifecycle()
     test_a_static_biped_quick_walk()
@@ -1833,4 +2063,6 @@ if __name__ == "__main__":
     test_q_linked_collection_and_library_override_rigs()
     test_r_nla_additive_layer_and_path_utilities()
     test_s_adaptive_slope_impact_weight_and_foot_collision_guard()
+    test_t_all_inputs_realtime_live_and_new_biomechanics()
+    test_u_style_presets_path_presets_and_ux_operators()
     print("\nALL FOOTWORK BLENDER 5.3.1 TESTS PASSED SUCCESSFULLY!")

@@ -17,6 +17,8 @@ _SUPPRESS_DEPTH: int = 0
 _CURVE_SIGS: dict[str, tuple] = {}
 _GROUND_SIGS: dict[str, tuple] = {}
 _TARGET_SIGS: dict[str, tuple] = {}
+_ARM_SIGS: dict[str, tuple] = {}
+_SCENE_RANGE_SIGS: dict[str, tuple] = {}
 _PENDING_QUEUE: list[tuple[str, str]] = []  # (scene_name, arm_name)
 _REGEN_GAIT_QUEUE: set[tuple[str, str]] = set()
 _TIMER_REGISTERED: bool = False
@@ -37,6 +39,9 @@ _CROWD_SYNC_GAIT_ATTRS = (
     "step_height",
     "hip_bob",
     "hip_sway",
+    "crouch_offset",
+    "spine_twist_amount",
+    "elbow_bend_deg",
     "rigify_arm_mode",
     "rigify_disable_ik_stretch",
     "arm_swing_amount",
@@ -49,10 +54,14 @@ _CROWD_SYNC_GAIT_ATTRS = (
 
 _CROWD_SYNC_LIVE_ATTRS = (
     "speed_scale",
+    "timing_mode",
     "ground_mode",
     "ground_object",
+    "ground_offset",
+    "organic_variation",
     "stair_mode",
     "step_clearance",
+    "foot_length",
     "body_height_smoothing",
     "adaptive_slope_speed",
     "slope_lean_amount",
@@ -60,10 +69,22 @@ _CROWD_SYNC_LIVE_ATTRS = (
     "step_impact_weight",
     "prevent_foot_collision",
     "min_foot_separation",
+    "foot_lock_strength",
+    "preserve_foot_roll",
+    "anti_overstretch",
+    "head_look_into_turns",
     "turn_smoothing",
+    "turn_in_place",
+    "turn_in_place_angle",
+    "turn_in_place_speed",
     "bank_into_turns",
     "bank_amount",
     "align_slope_pitch",
+    "stop_at_end",
+    "settle_frames",
+    "start_delay_frames",
+    "ease_in_frames",
+    "brake_distance",
     "facing_mode",
     "facing_angle",
     "look_at_target",
@@ -73,6 +94,22 @@ _CROWD_SYNC_LIVE_ATTRS = (
     "use_nla_layer",
     "acting_action",
 )
+
+
+def tag_redraw_all_views() -> None:
+    """Tag 3D Viewport, animation editors, and Properties panel for immediate redraw."""
+    if bpy.app.background:
+        return
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    redraw_types = {"VIEW_3D", "DOPESHEET_EDITOR", "GRAPH_EDITOR", "NLA_EDITOR", "PROPERTIES"}
+    for win in wm.windows:
+        if win.screen is None:
+            continue
+        for area in win.screen.areas:
+            if area.type in redraw_types:
+                area.tag_redraw()
 
 
 def push_suppress() -> None:
@@ -113,8 +150,26 @@ def _compute_ground_signature(ground_obj: Optional[bpy.types.Object]) -> tuple:
     return (mw_sig, nv, np_)
 
 
-def record_setup_signatures(setup) -> None:
-    """Snapshot curve, ground & target signatures after a solve so we don't re-trigger."""
+def _compute_armature_signature(arm_obj: Optional[bpy.types.Object]) -> tuple:
+    if arm_obj is None:
+        return ()
+    mw = arm_obj.matrix_world
+    return tuple(round(mw[r][c], 5) for r in range(4) for c in range(4))
+
+
+def _compute_scene_range_signature(scene: Optional[bpy.types.Scene]) -> tuple:
+    if scene is None:
+        return ()
+    return (
+        int(scene.frame_start),
+        int(scene.frame_end),
+        int(scene.render.fps),
+        round(float(scene.render.fps_base), 6),
+    )
+
+
+def record_setup_signatures(setup, scene: Optional[bpy.types.Scene] = None) -> None:
+    """Snapshot curve, ground, target, armature & scene range signatures after a solve."""
     if setup.path_object is not None:
         _CURVE_SIGS[setup.path_object.name] = curve_sampler.compute_curve_signature(
             setup.path_object
@@ -126,6 +181,12 @@ def record_setup_signatures(setup) -> None:
     target_obj = getattr(setup, "look_at_target", None)
     if target_obj is not None:
         _TARGET_SIGS[target_obj.name] = _compute_target_signature(target_obj)
+    if setup.armature_object is not None:
+        _ARM_SIGS[setup.armature_object.name] = _compute_armature_signature(
+            setup.armature_object
+        )
+    if scene is not None:
+        _SCENE_RANGE_SIGS[scene.name] = _compute_scene_range_signature(scene)
 
 
 def _maybe_regen_procedural_source(scene: bpy.types.Scene, setup) -> None:
@@ -133,6 +194,11 @@ def _maybe_regen_procedural_source(scene: bpy.types.Scene, setup) -> None:
     arm_obj = setup.armature_object
     if arm_obj is None:
         return
+    from . import gait_library, procedural_gait
+
+    # Always invalidate cached gait variants so stride/posture edits propagate into gait events
+    gait_library.invalidate_rig_variants(arm_obj)
+
     src_act = setup.source_action
     can_regen = src_act is None or (
         getattr(src_act, "library", None) is None
@@ -141,9 +207,6 @@ def _maybe_regen_procedural_source(scene: bpy.types.Scene, setup) -> None:
     if not can_regen:
         return
 
-    from . import gait_library, procedural_gait
-
-    gait_library.invalidate_rig_variants(arm_obj)
     target_act_name = src_act.name if src_act is not None else None
     procedural_gait.generate_procedural_walk_action(
         scene,
@@ -167,12 +230,12 @@ def _solve_under_lock(
     _IS_SOLVING = True
     push_suppress()
     try:
-        record_setup_signatures(setup)
+        record_setup_signatures(setup, scene=scene)
         if regen_gait:
             _maybe_regen_procedural_source(scene, setup)
         if setup.source_action is not None and setup.path_object is not None:
             footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
-        record_setup_signatures(setup)
+        record_setup_signatures(setup, scene=scene)
 
         if propagate_crowd and getattr(setup, "sync_crowd_live", True) and setup.crowd_group:
             state = getattr(scene, "footwork_state", None)
@@ -200,7 +263,7 @@ def _solve_under_lock(
                         _maybe_regen_procedural_source(scene, sib)
                     if sib.source_action is not None:
                         footwork_solver.solve_walk_on_path(scene, sib, force_reanalyze=False)
-                        record_setup_signatures(sib)
+                        record_setup_signatures(sib, scene=scene)
     except Exception as exc:
         setup.status_message = f"Solve error: {exc}"
     finally:
@@ -236,16 +299,16 @@ def _timer_flush_pending():
                 and setup.path_object is not None
                 and (setup.source_action is not None or do_regen)
             ):
-                _solve_under_lock(scene, setup, regen_gait=do_regen)
+                wm = getattr(bpy.context, "window_manager", None)
+                win = wm.windows[0] if (wm is not None and len(wm.windows) > 0) else None
+                if win is not None:
+                    with bpy.context.temp_override(window=win, scene=scene):
+                        _solve_under_lock(scene, setup, regen_gait=do_regen)
+                else:
+                    _solve_under_lock(scene, setup, regen_gait=do_regen)
                 break
 
-    # Tag 3D viewports for redraw
-    wm = getattr(bpy.context, "window_manager", None)
-    if wm is not None:
-        for win in wm.windows:
-            for area in win.screen.areas:
-                if area.type == "VIEW_3D":
-                    area.tag_redraw()
+    tag_redraw_all_views()
     return None
 
 
@@ -254,11 +317,15 @@ def schedule_or_solve_setup(
     setup,
     regen_gait: bool = False,
 ) -> None:
-    """Solve immediately in headless mode or coalesce via 8ms (~120Hz) UI timer."""
+    """Solve synchronously when Rust is available (3-9ms, keeps Ctrl+Z Undo) or coalesce via UI timer."""
     if setup.armature_object is None:
         return
-    if bpy.app.background:
+    from . import rust_backend
+
+    if bpy.app.background or rust_backend.is_available():
         _solve_under_lock(scene, setup, regen_gait=regen_gait)
+        if not bpy.app.background:
+            tag_redraw_all_views()
         return
 
     global _TIMER_REGISTERED
@@ -274,7 +341,7 @@ def schedule_or_solve_setup(
 
 @persistent
 def on_depsgraph_update_post(scene, depsgraph=None) -> None:
-    """Detect curve, ground, or look-at target edits and re-solve affected setups."""
+    """Detect curve, ground, look-at, armature, action, or timeline-range edits and re-solve."""
     if is_solving() or scene is None:
         return
 
@@ -288,11 +355,17 @@ def on_depsgraph_update_post(scene, depsgraph=None) -> None:
             if upd.id is not None:
                 orig_id = upd.id.original
                 updated_ids.add(orig_id)
-                if isinstance(orig_id, bpy.types.Action) and "_fw_src_ver" in orig_id:
+                if (
+                    isinstance(orig_id, bpy.types.Action)
+                    and getattr(orig_id, "library", None) is None
+                ):
                     try:
-                        orig_id["_fw_src_ver"] = int(orig_id["_fw_src_ver"]) + 1
+                        orig_id["_fw_src_ver"] = int(orig_id.get("_fw_src_ver", 0)) + 1
                     except Exception:
                         pass
+
+    scene_range_sig = _compute_scene_range_signature(scene)
+    scene_range_changed = scene_range_sig != _SCENE_RANGE_SIGS.get(scene.name)
 
     for setup in state.setups:
         if (
@@ -307,10 +380,9 @@ def on_depsgraph_update_post(scene, depsgraph=None) -> None:
         if path_obj.type != "CURVE" or path_obj.data is None:
             continue
 
+        arm_obj = setup.armature_object
         ground_obj = setup.ground_object
-        curve_touched = (
-            path_obj in updated_ids or path_obj.data in updated_ids
-        )
+        curve_touched = path_obj in updated_ids or path_obj.data in updated_ids
         ground_touched = (
             setup.ground_mode == "TERRAIN_MESH"
             and ground_obj is not None
@@ -321,7 +393,6 @@ def on_depsgraph_update_post(scene, depsgraph=None) -> None:
 
             rust_backend.invalidate_terrain_cache(ground_obj.name)
 
-        # Also check lightweight geometry/transform signature when small enough
         new_sig = curve_sampler.compute_curve_signature(path_obj)
         sig_changed = new_sig != _CURVE_SIGS.get(path_obj.name)
 
@@ -336,14 +407,70 @@ def on_depsgraph_update_post(scene, depsgraph=None) -> None:
             tsig = _compute_target_signature(target_obj)
             target_sig_changed = tsig != _TARGET_SIGS.get(target_obj.name)
 
+        arm_sig = _compute_armature_signature(arm_obj)
+        arm_sig_changed = arm_sig != _ARM_SIGS.get(arm_obj.name)
+
+        range_dirty = bool(setup.use_scene_frame_range and scene_range_changed)
+
+        watched_actions = [setup.source_action]
+        acting_act = getattr(setup, "acting_action", None)
+        if acting_act is not None:
+            watched_actions.append(acting_act)
+        if scene.animation_data is not None and scene.animation_data.action is not None:
+            watched_actions.append(scene.animation_data.action)
+        for ev in setup.path_events:
+            if ev.enabled and ev.gait_action is not None:
+                watched_actions.append(ev.gait_action)
+        action_touched = any(act in updated_ids for act in watched_actions)
+
         if (
             curve_touched
             or sig_changed
             or ground_touched
             or ground_sig_changed
             or target_sig_changed
+            or arm_sig_changed
+            or range_dirty
+            or action_touched
         ):
             schedule_or_solve_setup(scene, setup)
+
+
+@persistent
+def on_save_pre(_dummy=None) -> None:
+    """Flush any deferred F-curve writes on FootWork source actions before saving the .blend."""
+    dirty_acts = [
+        act
+        for act in bpy.data.actions
+        if getattr(act, "library", None) is None and act.get("_fw_fcurves_dirty")
+    ]
+    if not dirty_acts:
+        return
+    dirty_set = set(dirty_acts)
+    for scene in bpy.data.scenes:
+        state = getattr(scene, "footwork_state", None)
+        if state is None:
+            continue
+        for setup in state.setups:
+            if (
+                setup.armature_object is None
+                or setup.source_action is None
+                or setup.source_action not in dirty_set
+            ):
+                continue
+            try:
+                from . import procedural_gait
+
+                procedural_gait.generate_procedural_walk_action(
+                    scene,
+                    setup.armature_object,
+                    setup,
+                    action_name=setup.source_action.name,
+                    assign_as_source=False,
+                    write_action_fcurves=True,
+                )
+            except Exception:
+                pass
 
 
 @persistent
@@ -352,6 +479,8 @@ def on_load_post(_dummy=None) -> None:
     _CURVE_SIGS.clear()
     _GROUND_SIGS.clear()
     _TARGET_SIGS.clear()
+    _ARM_SIGS.clear()
+    _SCENE_RANGE_SIGS.clear()
     _PENDING_QUEUE.clear()
     _REGEN_GAIT_QUEUE.clear()
     footwork_solver.clear_runtime_caches()
@@ -460,6 +589,8 @@ def register() -> None:
         bpy.app.handlers.depsgraph_update_post.append(on_depsgraph_update_post)
     if on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(on_load_post)
+    if on_save_pre not in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.append(on_save_pre)
 
     if not bpy.app.background and _DRAW_HANDLE is None:
         _DRAW_HANDLE = bpy.types.SpaceView3D.draw_handler_add(
@@ -468,7 +599,7 @@ def register() -> None:
 
 
 def unregister() -> None:
-    global _DRAW_HANDLE, _TIMER_REGISTERED
+    global _DRAW_HANDLE, _TIMER_REGISTERED, _SUPPRESS_DEPTH
     if _DRAW_HANDLE is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_DRAW_HANDLE, "WINDOW")
         _DRAW_HANDLE = None
@@ -484,8 +615,12 @@ def unregister() -> None:
         bpy.app.handlers.depsgraph_update_post.remove(on_depsgraph_update_post)
     if on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(on_load_post)
+    if on_save_pre in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(on_save_pre)
 
     _CURVE_SIGS.clear()
     _GROUND_SIGS.clear()
     _TARGET_SIGS.clear()
+    _ARM_SIGS.clear()
+    _SCENE_RANGE_SIGS.clear()
     footwork_solver.clear_runtime_caches()

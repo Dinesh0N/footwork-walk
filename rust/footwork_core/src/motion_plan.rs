@@ -142,14 +142,8 @@ pub fn build_motion_plan(
     ground_mode: i32,
     base_ground_z: f64,
 ) -> MotionPlan {
-    let dt = 1.0 / fps.max(1.0);
     let l = sampler.total_length;
     let n_g = gaits.len().max(1);
-    let primary = gaits[0];
-    let mut gait_w = vec![0.0; n_frames * n_g];
-    for i in 0..n_frames {
-        gait_w[i * n_g] = 1.0;
-    }
 
     let mut pauses: Vec<(f64, i32)> = Vec::new();
     let mut speed_evs: Vec<(f64, f64, f64)> = Vec::new();
@@ -176,6 +170,107 @@ pub fn build_motion_plan(
     gait_evs.sort_by(|a, b| a.0.total_cmp(&b.0));
     facing_evs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+    if fit_range_mode {
+        let end_d = if sampler.cyclic {
+            start_offset + (l - start_offset - end_offset.max(0.0)).max(0.0)
+        } else {
+            start_offset.max(l - end_offset.max(0.0))
+        };
+        if end_d <= start_offset + 1e-5 || n_frames <= 1 {
+            return simulate_motion_state_machine(
+                sampler, terrain, gaits, &pauses, &speed_evs, &gait_evs, &facing_evs, &markers,
+                n_frames, fps, stop_at_end, speed_vals, facing_vals_deg, start_offset, end_offset,
+                settle_len, brake_user, ease_in, delay, turn_smoothing, turn_in_place,
+                turn_in_place_angle, turn_in_place_speed, phase_offset, adaptive_slope_speed,
+                ground_mode, base_ground_z, 1.0,
+            );
+        }
+        let target_idx = if stop_at_end && !sampler.cyclic {
+            (n_frames - 1).saturating_sub(settle_len.max(0) as usize).max(1)
+        } else {
+            n_frames - 1
+        };
+        let mut lo = 0.002f64;
+        let mut hi = 200.0f64;
+        for _ in 0..20 {
+            let mid = 0.5 * (lo + hi);
+            let cand = simulate_motion_state_machine(
+                sampler, terrain, gaits, &pauses, &speed_evs, &gait_evs, &facing_evs, &markers,
+                n_frames, fps, stop_at_end, speed_vals, facing_vals_deg, start_offset, end_offset,
+                settle_len, brake_user, ease_in, delay, turn_smoothing, turn_in_place,
+                turn_in_place_angle, turn_in_place_speed, phase_offset, adaptive_slope_speed,
+                ground_mode, base_ground_z, mid,
+            );
+            if stop_at_end && !sampler.cyclic {
+                if cand.dist[target_idx] < end_d - 1e-4 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            } else if cand.dist[target_idx] < end_d {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return simulate_motion_state_machine(
+            sampler, terrain, gaits, &pauses, &speed_evs, &gait_evs, &facing_evs, &markers,
+            n_frames, fps, stop_at_end, speed_vals, facing_vals_deg, start_offset, end_offset,
+            settle_len, brake_user, ease_in, delay, turn_smoothing, turn_in_place,
+            turn_in_place_angle, turn_in_place_speed, phase_offset, adaptive_slope_speed,
+            ground_mode, base_ground_z, 0.5 * (lo + hi),
+        );
+    }
+
+    simulate_motion_state_machine(
+        sampler, terrain, gaits, &pauses, &speed_evs, &gait_evs, &facing_evs, &markers,
+        n_frames, fps, stop_at_end, speed_vals, facing_vals_deg, start_offset, end_offset,
+        settle_len, brake_user, ease_in, delay, turn_smoothing, turn_in_place,
+        turn_in_place_angle, turn_in_place_speed, phase_offset, adaptive_slope_speed,
+        ground_mode, base_ground_z, 1.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_motion_state_machine(
+    sampler: &CurveSampler,
+    terrain: Option<&TerrainGrid>,
+    gaits: &[&GaitData],
+    pauses: &[(f64, i32)],
+    speed_evs: &[(f64, f64, f64)],
+    gait_evs: &[(f64, usize, f64)],
+    facing_evs: &[(f64, f64, f64)],
+    markers: &[(i32, f64)],
+    n_frames: usize,
+    fps: f64,
+    stop_at_end: bool,
+    speed_vals: &[f64],
+    facing_vals_deg: &[f64],
+    start_offset: f64,
+    end_offset: f64,
+    settle_len: i32,
+    brake_user: f64,
+    ease_in: i32,
+    delay: i32,
+    turn_smoothing: f64,
+    turn_in_place: bool,
+    turn_in_place_angle: f64,
+    turn_in_place_speed: f64,
+    phase_offset: f64,
+    adaptive_slope_speed: f64,
+    ground_mode: i32,
+    base_ground_z: f64,
+    speed_mult: f64,
+) -> MotionPlan {
+    let dt = 1.0 / fps.max(1.0);
+    let l = sampler.total_length;
+    let n_g = gaits.len().max(1);
+    let primary = gaits[0];
+    let mut gait_w = vec![0.0; n_frames * n_g];
+    for i in 0..n_frames {
+        gait_w[i * n_g] = 1.0;
+    }
+
     let mut plan = MotionPlan {
         dist: vec![0.0; n_frames],
         phase: vec![0.0; n_frames],
@@ -186,25 +281,8 @@ pub fn build_motion_plan(
         gait_w,
         dominant: vec![0; n_frames],
         corners: Vec::new(),
-        markers,
+        markers: markers.to_vec(),
     };
-
-    if fit_range_mode {
-        let travel_span = (l - start_offset).max(0.0);
-        let total_dur = dt.max(((n_frames.saturating_sub(1)) as f64) * dt);
-        let fit_speed = travel_span / total_dur;
-        let cycle_rate = fit_speed / primary.avg_speed.max(0.05);
-        let mut cur_d = start_offset;
-        let mut phi = phase_offset;
-        for i in 0..n_frames {
-            plan.dist[i] = cur_d;
-            plan.phase[i] = phi;
-            plan.facing[i] = blend_scalar(cur_d, facing_vals_deg[i], &facing_evs).to_radians();
-            cur_d += fit_speed * dt;
-            phi += cycle_rate * dt * primary.fps / (primary.period.max(1) as f64);
-        }
-        return plan;
-    }
 
     let corners = if turn_in_place {
         sampler.detect_corners(turn_in_place_angle, 0.5)
@@ -214,7 +292,7 @@ pub fn build_motion_plan(
     plan.corners = corners.clone();
 
     let mut stops: Vec<StopPoint> = Vec::new();
-    for (d_p, hold) in pauses {
+    for &(d_p, hold) in pauses {
         if d_p > start_offset + 1e-4 && (sampler.cyclic || d_p < l - 1e-4) {
             stops.push(StopPoint { d: d_p, kind: 0, hold, corner_idx: 0 });
         }
@@ -256,7 +334,7 @@ pub fn build_motion_plan(
         plan.dist[i] = d_now;
         plan.phase[i] = phi;
         if !gait_evs.is_empty() {
-            blend_gait(d_now, n_g, &gait_evs, &mut tmp_w);
+            blend_gait(d_now, n_g, gait_evs, &mut tmp_w);
             let dst = &mut plan.gait_w[i * n_g..(i + 1) * n_g];
             dst.copy_from_slice(&tmp_w);
             let mut dom = 0usize;
@@ -272,7 +350,7 @@ pub fn build_motion_plan(
                 tmp_w[g] = 0.0;
             }
         }
-        plan.facing[i] = blend_scalar(d_now, facing_vals_deg[i], &facing_evs).to_radians();
+        plan.facing[i] = blend_scalar(d_now, facing_vals_deg[i], facing_evs).to_radians();
         let slope_k = eval_slope_speed_factor(
             d_now,
             adaptive_slope_speed,
@@ -283,8 +361,8 @@ pub fn build_motion_plan(
             lookahead,
             base_ground_z,
         );
-        let spd = speed_vals[i] * slope_k * if !speed_evs.is_empty() {
-            blend_scalar(d_now, 1.0, &speed_evs)
+        let spd = speed_vals[i] * speed_mult * slope_k * if !speed_evs.is_empty() {
+            blend_scalar(d_now, 1.0, speed_evs)
         } else {
             1.0
         };

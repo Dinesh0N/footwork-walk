@@ -453,6 +453,8 @@ pub fn synthesize_generic_cycle(
     step_h: f64,
     bob_amp: f64,
     sway_amp: f64,
+    crouch_offset: f64,
+    spine_twist_amount: f64,
     n_feet: usize,
     n_poles: usize,
     has_pelvis: bool,
@@ -491,7 +493,7 @@ pub fn synthesize_generic_cycle(
 
         // 1. Root
         let root_delta = if !has_pelvis {
-            let bob_z = -bob_amp * (4.0 * PI * t).cos();
+            let bob_z = crouch_offset - bob_amp * (4.0 * PI * t).cos();
             let sway_x = sway_amp * (2.0 * PI * t).sin();
             up_world.scale(bob_z).add(right_world.scale(sway_x))
         } else {
@@ -505,9 +507,9 @@ pub fn synthesize_generic_cycle(
         // 2. Pelvis
         let mut cursor = 1usize;
         if has_pelvis {
-            let bob_z = -bob_amp * (4.0 * PI * t).cos();
+            let bob_z = crouch_offset - bob_amp * (4.0 * PI * t).cos();
             let sway_x = sway_amp * (2.0 * PI * t).sin();
-            let yaw_rad = 0.05 * (2.0 * PI * t).sin();
+            let yaw_rad = 0.05 * spine_twist_amount * (2.0 * PI * t).sin();
             let p_rest = rest_world[cursor];
             let p_pos = p_rest.translation().add(up_world.scale(bob_z)).add(right_world.scale(sway_x));
             let p_rot = Quat::from_axis_angle(up_world, yaw_rad).to_mat3().mul(p_rest.to_mat3());
@@ -689,6 +691,9 @@ pub fn synthesize_rigify_cycle(
     user_lean_deg: f64,
     step_width_off: f64,
     toe_out_deg: f64,
+    crouch_offset: f64,
+    spine_twist_amount: f64,
+    elbow_bend_deg: f64,
     leg_len: f64,
     rest_leg_span: f64,
     neck_follow: f64,
@@ -718,25 +723,34 @@ pub fn synthesize_rigify_cycle(
 
     let stride = user_stride * p.stride_scale;
     let step_h = user_step_h * p.lift_scale;
-    let bob_amp = user_bob.max(p.bob * (leg_len / 0.99));
-    let sway_amp = user_sway.max(p.sway * (leg_len / 0.99));
+    let bob_scale = if is_walk_base { 1.0 } else { p.bob / 0.028 };
+    let sway_scale = if is_walk_base { 1.0 } else { p.sway / 0.028 };
+    let bob_amp = (user_bob * bob_scale).max(0.0);
+    let sway_amp = (user_sway * sway_scale).max(0.0);
 
     let half_str = 0.5 * stride;
     let max_safe_vert = ((0.990 * leg_len).powi(2) - half_str * half_str).max(0.05).sqrt();
+    let min_safe_crouch = (rest_leg_span - max_safe_vert).max(0.0);
     let mut needed_crouch = (rest_leg_span - max_safe_vert).max(0.02 * leg_len).min(0.18 * leg_len);
     if preset_id == 4 {
         needed_crouch = needed_crouch.max(0.14 * leg_len);
     } else if preset_id == 3 {
         needed_crouch = needed_crouch.max(0.06 * leg_len);
     }
+    let posture_z = (-needed_crouch + crouch_offset).min(-min_safe_crouch);
 
-    let lean_rad = if is_walk_base { user_lean_deg } else { p.lean_deg }.to_radians();
-    let hip_tilt_rad = p.hip_tilt_deg.to_radians();
-    let hip_twist_rad = p.hip_twist_deg.to_radians();
-    let chest_twist_rad = p.chest_twist_deg.to_radians();
+    let lean_deg_eff = if is_walk_base {
+        user_lean_deg
+    } else {
+        p.lean_deg + (user_lean_deg - 2.5)
+    };
+    let lean_rad = lean_deg_eff.to_radians();
+    let hip_tilt_rad = (p.hip_tilt_deg * spine_twist_amount).to_radians();
+    let hip_twist_rad = (p.hip_twist_deg * spine_twist_amount).to_radians();
+    let chest_twist_rad = (p.chest_twist_deg * spine_twist_amount).to_radians();
     let arm_spread_rad = arm_spread_deg.to_radians();
     let arm_swing_rad = p.arm_swing_deg.to_radians() * arm_swing_mult;
-    let elbow_base_rad = p.elbow_base_deg.to_radians();
+    let elbow_base_rad = (p.elbow_base_deg + elbow_bend_deg).clamp(0.0, 135.0).to_radians();
     let elbow_dyn_rad = p.elbow_dyn_deg.to_radians() * arm_swing_mult;
     let heel_strike_rad = p.heel_strike_deg.to_radians() * roll_mult;
     let heel_peel_rad = p.heel_peel_deg.to_radians() * roll_mult;
@@ -769,7 +783,7 @@ pub fn synthesize_rigify_cycle(
             let sway_x = sway_amp * (2.0 * PI * (t - 0.08)).sin();
             let t_pos = m_torso_rest
                 .translation()
-                .add(up_world.scale(-needed_crouch + bob_z))
+                .add(up_world.scale(posture_z + bob_z))
                 .add(left_world.scale(sway_x));
             q_torso_delta = Quat::from_axis_angle(right_world, lean_rad);
             let t_rot = q_torso_delta.to_mat3().mul(m_torso_rest.to_mat3());

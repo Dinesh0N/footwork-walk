@@ -211,14 +211,15 @@ def configure_rigify_limb_switches(
                         channelbag, dp, 0, first_f, [1.0] * len(first_f),
                         group_name=tp.name, interpolation="CONSTANT",
                     )
-            if disable_ik_stretch and "IK_Stretch" in tp:
-                _safe_set_prop(tp, "IK_Stretch", 0.0)
+            if "IK_Stretch" in tp:
+                stretch_val = 0.0 if disable_ik_stretch else 1.0
+                _safe_set_prop(tp, "IK_Stretch", stretch_val)
                 dp = compat.pose_bone_data_path(tp.name, '["IK_Stretch"]')
                 written_keys.add((dp, 0))
-                prop_specs.append((dp, 0, tp.name, 0.0))
+                prop_specs.append((dp, 0, tp.name, stretch_val))
                 if write_fcurves:
                     compat.write_fcurve_samples(
-                        channelbag, dp, 0, first_f, [0.0] * len(first_f),
+                        channelbag, dp, 0, first_f, [stretch_val] * len(first_f),
                         group_name=tp.name, interpolation="CONSTANT",
                     )
 
@@ -245,6 +246,23 @@ def configure_rigify_limb_switches(
                         channelbag, dp, 0, first_f, [2.0] * len(first_f),
                         group_name=ap.name, interpolation="CONSTANT",
                     )
+
+    if need_rig_set:
+        reset_names: list[str] = []
+        if arm_mode in ("KEEP", "IK_SWING"):
+            for side in ("L", "R"):
+                reset_names.extend((f"shoulder.{side}", f"upper_arm_fk.{side}", f"forearm_fk.{side}", f"hand_fk.{side}"))
+        if arm_mode in ("KEEP", "FK_SWING"):
+            for side in ("L", "R"):
+                reset_names.append(f"hand_ik.{side}")
+        id4 = Matrix.Identity(4)
+        for bname in reset_names:
+            rpb = pbs.get(bname)
+            if rpb is not None:
+                try:
+                    rpb.matrix_basis = id4
+                except Exception:
+                    pass
 
     if action is not None and need_rig_set:
         action["_fw_rigify_sw_sig"] = sw_sig
@@ -391,11 +409,18 @@ def generate_rigify_human_walk_action(
     user_step_h = float(setup.step_height)
     user_bob = float(setup.hip_bob)
     user_sway = float(setup.hip_sway)
+    crouch_off = float(getattr(setup, "crouch_offset", 0.0))
+    spine_twist_mult = float(getattr(setup, "spine_twist_amount", 1.0))
+    elbow_bend_deg = float(getattr(setup, "elbow_bend_deg", 0.0))
 
+    leg_scale = leg_len / 0.99
     stride = user_stride * p["stride_scale"]
     step_h = user_step_h * p["lift_scale"]
-    bob_amp = max(user_bob, p["bob"] * (leg_len / 0.99))
-    sway_amp = max(user_sway, p["sway"] * (leg_len / 0.99))
+    # Bug A fix: scale proportionally from user bob/sway so setting 0.0 really yields 0.0
+    bob_scale = p["bob"] / 0.032 if 0.032 > 1e-6 else 1.0
+    sway_scale = p["sway"] / 0.025 if 0.025 > 1e-6 else 1.0
+    bob_amp = user_bob * bob_scale * leg_scale
+    sway_amp = user_sway * sway_scale * leg_scale
 
     half_str = 0.5 * stride
     max_safe_vert = math.sqrt(max(0.05, (0.990 * leg_len) ** 2 - half_str ** 2))
@@ -407,20 +432,22 @@ def generate_rigify_human_walk_action(
         needed_crouch = max(needed_crouch, 0.14 * leg_len)
     elif preset_name == "BIPED_RUN":
         needed_crouch = max(needed_crouch, 0.06 * leg_len)
+    posture_z = max(-0.45 * leg_len, min(0.20 * leg_len, crouch_off))
 
     user_lean_deg = float(getattr(setup, "torso_lean_deg", p["lean_deg"]))
-    lean_rad = math.radians(
-        user_lean_deg if preset_name in ("AUTO", "BIPED_WALK") else p["lean_deg"]
-    )
+    # Bug B fix: offset preset lean by user deviation from default 2.5 deg
+    is_walk_base = preset_name in ("AUTO", "BIPED_WALK")
+    lean_deg_eff = user_lean_deg if is_walk_base else (p["lean_deg"] + (user_lean_deg - 2.5))
+    lean_rad = math.radians(lean_deg_eff)
     hip_tilt_rad = math.radians(p["hip_tilt_deg"])
-    hip_twist_rad = math.radians(p["hip_twist_deg"])
-    chest_twist_rad = math.radians(p["chest_twist_deg"])
+    hip_twist_rad = math.radians(p["hip_twist_deg"]) * spine_twist_mult
+    chest_twist_rad = math.radians(p["chest_twist_deg"]) * spine_twist_mult
 
     arm_swing_mult = float(getattr(setup, "arm_swing_amount", 1.0))
     arm_spread_deg = float(getattr(setup, "arm_spread_deg", 9.0))
     arm_spread_rad = math.radians(arm_spread_deg)
     arm_swing_rad = math.radians(p["arm_swing_deg"]) * arm_swing_mult
-    elbow_base_rad = math.radians(p["elbow_base_deg"])
+    elbow_base_rad = math.radians(p["elbow_base_deg"] + elbow_bend_deg)
     elbow_dyn_rad = math.radians(p["elbow_dyn_deg"]) * arm_swing_mult
 
     roll_mult = float(getattr(setup, "foot_roll_amount", 1.0))
@@ -479,6 +506,9 @@ def generate_rigify_human_walk_action(
             user_lean_deg=user_lean_deg,
             step_width_off=step_width_off,
             toe_out_deg=toe_out_deg,
+            crouch_offset=crouch_off,
+            spine_twist_amount=spine_twist_mult,
+            elbow_bend_deg=elbow_bend_deg,
             leg_len=leg_len,
             rest_leg_span=rest_leg_span,
             neck_follow=neck_follow,
@@ -619,7 +649,7 @@ def generate_rigify_human_walk_action(
                     t_rest = rest_world[torso_pb.name]
                     t_pos = (
                         t_rest.translation
-                        + up_world * (-needed_crouch + bob_z)
+                        + up_world * (-needed_crouch + posture_z + bob_z)
                         + left_world * sway_x
                     )
                     t_rot = Matrix.Rotation(lean_rad, 3, right_world) @ t_rest.to_3x3()

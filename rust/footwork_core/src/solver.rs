@@ -108,6 +108,9 @@ pub fn solve_walk(
     step_impact_weight: f64,
     prevent_foot_collision: bool,
     min_foot_separation: f64,
+    ground_offset: f64,
+    organic_variation: f64,
+    variation_seed: u32,
     exact_depsgraph_bake: bool,
     head_h: f64,
     // Output buffers preallocated by caller:
@@ -125,7 +128,7 @@ pub fn solve_walk(
     let n_g = gaits.len();
     let n_tracked = primary.n_tracked;
     let n_feet = primary.n_feet;
-    let base_ground_z = sampler.points.first().map(|p| p.z).unwrap_or(0.0);
+    let base_ground_z = sampler.points.first().map(|p| p.z).unwrap_or(0.0) + ground_offset;
 
     let plan = build_motion_plan(
         sampler,
@@ -162,13 +165,13 @@ pub fn solve_walk(
         if ground_mode == 2 {
             if let Some(tg) = terrain {
                 if let Some((hz, hn)) = tg.raycast_down(p.x, p.y, p.z) {
-                    return (hz, hn);
+                    return (hz + ground_offset, hn);
                 }
             }
-            return (sampler.nearest_curve_z(p.x, p.y), Vec3::UNIT_Z);
+            return (sampler.nearest_curve_z(p.x, p.y) + ground_offset, Vec3::UNIT_Z);
         }
         if ground_mode == 1 {
-            return (sampler.nearest_curve_z(p.x, p.y), Vec3::UNIT_Z);
+            return (sampler.nearest_curve_z(p.x, p.y) + ground_offset, Vec3::UNIT_Z);
         }
         let _ = p;
         (fallback_z, Vec3::UNIT_Z)
@@ -225,14 +228,32 @@ pub fn solve_walk(
         }
 
         let mut slope_pitch = 0.0;
-        if cs.tangent_3d.length_sq() > 1e-8 {
-            let horiz = cs.tangent_3d.x.hypot(cs.tangent_3d.y);
-            if horiz > 1e-4 {
-                let raw_slope = cs.tangent_3d.z.atan2(horiz);
+        if (align_slope_pitch || slope_lean_amount.abs() > 1e-4) && ground_mode != 0 {
+            let mut raw_slope = 0.0;
+            let mut has_slope = false;
+            if ground_mode == 2 && terrain.is_some() && sampler.total_length > 0.2 {
+                let ds = 0.30;
+                let s0 = if sampler.cyclic { plan.dist[i] - ds } else { (plan.dist[i] - ds).max(0.0) };
+                let s1 = if sampler.cyclic { plan.dist[i] + ds } else { (plan.dist[i] + ds).min(sampler.total_length) };
+                let span_s = (s1 - s0).abs();
+                if span_s > 0.05 {
+                    let z0 = path_ground(s0, i).0;
+                    let z1 = path_ground(s1, i).0;
+                    raw_slope = (z1 - z0).atan2(span_s);
+                    has_slope = true;
+                }
+            } else if cs.tangent_3d.length_sq() > 1e-8 {
+                let horiz = cs.tangent_3d.x.hypot(cs.tangent_3d.y);
+                if horiz > 1e-4 {
+                    raw_slope = cs.tangent_3d.z.atan2(horiz);
+                    has_slope = true;
+                }
+            }
+            if has_slope {
                 if align_slope_pitch {
                     slope_pitch += raw_slope * 0.65;
                 }
-                if slope_lean_amount > 1e-4 {
+                if slope_lean_amount.abs() > 1e-4 {
                     slope_pitch -= raw_slope * 0.35 * slope_lean_amount;
                 }
                 slope_pitch = slope_pitch.clamp(-0.45, 0.45);
@@ -393,9 +414,30 @@ pub fn solve_walk(
         let mut target_rot = unpinned_rot.clone();
 
         if fl_str > 1e-4 && !runs.is_empty() {
-            for &(i_in, i_out) in &runs {
+            for (run_idx, &(i_in, i_out)) in runs.iter().enumerate() {
                 let i_anc = if i_in == 0 { 0 } else { (i_in + i_out) / 2 };
                 let mut p_anc = unpinned_pos[i_anc];
+                let mut org_yaw_rad = 0.0;
+                if organic_variation > 1e-4 && plan.stand_w[i_anc] < 0.75 {
+                    let splitmix = |mut z: u64| -> f64 {
+                        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        z ^= z >> 31;
+                        ((z >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
+                    };
+                    let base_h = (variation_seed as u64)
+                        .wrapping_mul(0xD6E8_FEB8_6659_FD93)
+                        ^ ((f_i as u64).wrapping_mul(0x9E37_79B1_85EB_CA87))
+                        ^ ((run_idx as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
+                    let r_fwd = splitmix(base_h) * 0.038 * primary.leg_reach * organic_variation;
+                    let r_lat = splitmix(base_h.wrapping_add(1)) * 0.025 * primary.leg_reach * organic_variation;
+                    org_yaw_rad = splitmix(base_h.wrapping_add(2)) * 4.5f64.to_radians() * organic_variation;
+                    let fwd_a = body_fwd_xy[i_anc];
+                    let right_a = body_right_xy[i_anc];
+                    p_anc.x += fwd_a.x * r_fwd + right_a.x * r_lat;
+                    p_anc.y += fwd_a.y * r_fwd + right_a.y * r_lat;
+                }
                 if prevent_foot_collision && n_feet >= 2 && min_foot_separation > 1e-4 && has_opp_pair[f_i] {
                     let origin_anc = f_char_list[i_anc].translation();
                     let r_out = body_right_xy[i_anc].scale(foot_side_signs[f_i]);
@@ -455,7 +497,13 @@ pub fn solve_walk(
                 }
 
                 let p_lock = Vec3::new(p_anc.x, p_anc.y, gz + z_clear);
-                let q_anc = unpinned_rot[i_anc];
+                let q_anc = if org_yaw_rad.abs() > 1e-6 {
+                    Quat::from_axis_angle(Vec3::UNIT_Z, org_yaw_rad)
+                        .mul(unpinned_rot[i_anc])
+                        .normalized()
+                } else {
+                    unpinned_rot[i_anc]
+                };
                 let q_lock_base = if ground_mode == 2 {
                     align_quat_up(q_anc, gnorm, terrain_foot_conform)
                 } else {

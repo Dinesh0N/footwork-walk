@@ -1,6 +1,6 @@
 [package]
 name = "footwork_core"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "High-performance zero-dependency native solver for FootWork Walk Path (Blender 5.0-5.3)"

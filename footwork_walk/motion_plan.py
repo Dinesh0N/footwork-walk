@@ -218,27 +218,9 @@ def build_motion_plan(
         base = facing_anim[i] if facing_anim is not None else base_facing_deg
         return math.radians(_blend_scalar(d, base, facing_evs))
 
-    # ------------------------------------------------------------------ FIT RANGE
-    if setup.timing_mode == "FIT_RANGE":
-        travel_span = max(0.0, L - start_offset)
-        total_dur = max(dt, float(n - 1) * dt)
-        fit_speed = travel_span / total_dur
-        cycle_rate = fit_speed / max(0.05, primary.avg_speed)
-        cur_d = start_offset
-        phi = float(setup.phase_offset)
-        for i in range(n):
-            plan.dist[i] = cur_d
-            plan.phase[i] = phi
-            plan.facing[i] = facing_at(i, cur_d)
-            cur_d += fit_speed * dt
-            phi += cycle_rate * dt * primary.fps / float(primary.period)
-        return plan
-
-    # ------------------------------------------------------------------ STRIDE MATCH
     corners: list[Corner] = []
     if setup.turn_in_place:
         corners = detect_corners(sampler, float(setup.turn_in_place_angle))
-    plan.corners = corners
 
     stops: list[dict] = []
     for d_p, hold in pauses:
@@ -266,147 +248,165 @@ def build_motion_plan(
     delay = max(0, int(setup.start_delay_frames))
     resume_len = max(ease_in, settle_len, 6)
 
-    cur_d = start_offset
-    phi = float(setup.phase_offset)
-    stop_ptr = 0
-    if delay > 0:
-        state = "DELAY"
-    elif ease_in > 0:
-        state = "RAMP"
-    else:
-        state = "WALK"
-    counter = 0
-    ramp_len = ease_in if ease_in > 0 else resume_len
-    ramp_stand0 = 1.0
-    ramp_from_turn = False
-    hold_stop: Optional[dict] = None
-    hold_stand = 0.0
-    entry_stand = 0.0
-    turn_heading: Optional[float] = None
-    finished_corners: set[int] = set()
-
-    for i in range(n):
-        d_now = cur_d
-        plan.dist[i] = d_now
-        plan.phase[i] = phi
-        w = _blend_gait(d_now, n_g, gait_evs) if gait_evs else plan.gait_w[i]
-        plan.gait_w[i] = w
-        plan.dominant[i] = max(range(n_g), key=lambda k: w[k])
-        plan.facing[i] = facing_at(i, d_now)
-        spd = speed_vals[i] * (_blend_scalar(d_now, 1.0, speed_evs) if speed_evs else 1.0)
-
-        # Corner heading override zones (crisp pivot instead of lookahead pre-turn)
-        for c_idx, c in enumerate(corners):
-            if c.distance - corner_zone <= d_now < c.distance - 1e-6 and c_idx not in finished_corners:
-                plan.heading[i] = c.heading_in
-            elif c.distance - 1e-6 <= d_now <= c.distance + corner_zone:
-                if c_idx in finished_corners:
-                    plan.heading[i] = c.heading_out
-                else:
-                    plan.heading[i] = c.heading_in
-
-        k_state = 1.0
-        stand = 0.0
-        stride = 1.0
-        advance_phase = True
-        move = True
-
-        if state == "DELAY":
-            stand = 1.0
-            k_state = 0.0
-            advance_phase = False
-            move = False
-            counter += 1
-            if counter >= delay:
-                state, counter, ramp_len, ramp_stand0 = "RAMP", 0, (ease_in or resume_len), 1.0
-                ramp_from_turn = False
-        elif state == "RAMP":
-            a = _quintic(counter / float(max(1, ramp_len)))
-            stand = ramp_stand0 * (1.0 - a)
-            k_state = max(a, 0.02)
-            stride = a if ramp_from_turn else 1.0
-            counter += 1
-            if counter > ramp_len:
-                state = "WALK"
-        elif state == "HOLD":
-            if hold_stop is not None and hold_stop["kind"] == "PAUSE":
-                eff_settle = min(settle_len, max(1, hold_stop["hold"] // 2))
-            else:
-                eff_settle = settle_len
-            a_hold = _quintic(counter / float(eff_settle)) if eff_settle > 0 else 1.0
-            hold_stand = entry_stand + (1.0 - entry_stand) * a_hold
-            stand = hold_stand
-            k_state = 0.0
-            advance_phase = False
-            move = False
-            counter += 1
-            if hold_stop is not None and hold_stop["kind"] == "PAUSE" and counter >= hold_stop["hold"]:
-                state, counter, ramp_len, ramp_stand0 = "RAMP", 0, resume_len, hold_stand
-                ramp_from_turn = False
-        elif state == "TURN":
-            c = hold_stop["corner"]
-            a = _quintic(counter / float(max(1, hold_stop["hold"])))
-            turn_heading = c.heading_in + c.angle * a
-            plan.heading[i] = turn_heading
-            stride = 0.0
-            k_state = 0.0
-            move = False
-            counter += 1
-            if counter >= hold_stop["hold"]:
-                finished_corners.add(corners.index(c))
-                turn_heading = c.heading_out
-                state, counter, ramp_len, ramp_stand0 = "RAMP", 0, resume_len, 0.0
-                ramp_from_turn = True
-
-        # Braking toward the next stop
-        k_brake = 1.0
-        next_stop = stops[stop_ptr] if stop_ptr < len(stops) else None
-        if move and next_stop is not None:
-            brake = brake_user
-            if next_stop["kind"] == "TURN":
-                brake = max(brake, 0.45)
-            r = next_stop["d"] - d_now
-            if brake > 1e-4 and r < brake:
-                k_brake = max(0.12, math.sqrt(max(0.0, r) / brake))
-                if next_stop["kind"] == "TURN":
-                    stride = min(stride, k_brake)
-
-        plan.stand_w[i] = stand
-        plan.stride_f[i] = stride
-
-        # Advance to the next frame
-        phi_now = phi
-        cadence_k = math.sqrt(max(0.0, k_state * k_brake))
-        inv_period = sum(
-            w[g] * gait_list[g][1].fps / float(gait_list[g][1].period) for g in range(n_g)
+    def _simulate_motion(speed_mult: float) -> MotionPlan:
+        mp = MotionPlan(
+            dist=[0.0] * n,
+            phase=[0.0] * n,
+            stand_w=[0.0] * n,
+            stride_f=[1.0] * n,
+            facing=[0.0] * n,
+            heading=[None] * n,
+            gait_w=[[1.0] + [0.0] * (n_g - 1) for _ in range(n)],
+            dominant=[0] * n,
+            markers=markers,
+            corners=corners,
         )
-        if state == "TURN":
-            phi += speed_vals[i] * inv_period * dt
-        elif advance_phase:
-            phi += spd * cadence_k * inv_period * dt
+        cur_d = start_offset
+        phi = float(setup.phase_offset)
+        stop_ptr = 0
+        if delay > 0:
+            state = "DELAY"
+        elif ease_in > 0:
+            state = "RAMP"
+        else:
+            state = "WALK"
+        counter = 0
+        ramp_len = ease_in if ease_in > 0 else resume_len
+        ramp_stand0 = 1.0
+        ramp_from_turn = False
+        hold_stop: Optional[dict] = None
+        hold_stand = 0.0
+        entry_stand = 0.0
+        finished_corners: set[int] = set()
 
-        if move:
-            v_inst = 0.0
-            for g in range(n_g):
-                if w[g] > 1e-5:
-                    ana = gait_list[g][1]
-                    u = (phi_now * ana.period) % float(ana.period)
-                    i0 = int(math.floor(u))
-                    i1 = min(ana.period, i0 + 1)
-                    fr = u - i0
-                    v_inst += w[g] * (ana.v_char[i0] * (1.0 - fr) + ana.v_char[i1] * fr)
-            v_world = max(0.01, v_inst * spd) * k_state * k_brake
-            new_d = cur_d + v_world * dt
-            if next_stop is not None and new_d >= next_stop["d"]:
-                new_d = next_stop["d"]
-                stop_ptr += 1
-                hold_stop = next_stop
-                entry_stand = stand
-                counter = 0
-                if next_stop["kind"] == "TURN":
-                    state = "TURN"
+        for i in range(n):
+            d_now = cur_d
+            mp.dist[i] = d_now
+            mp.phase[i] = phi
+            w = _blend_gait(d_now, n_g, gait_evs) if gait_evs else mp.gait_w[i]
+            mp.gait_w[i] = w
+            mp.dominant[i] = max(range(n_g), key=lambda k: w[k])
+            mp.facing[i] = facing_at(i, d_now)
+            spd = speed_vals[i] * speed_mult * (_blend_scalar(d_now, 1.0, speed_evs) if speed_evs else 1.0)
+
+            for c_idx, c in enumerate(corners):
+                if c.distance - corner_zone <= d_now < c.distance - 1e-6 and c_idx not in finished_corners:
+                    mp.heading[i] = c.heading_in
+                elif c.distance - 1e-6 <= d_now <= c.distance + corner_zone:
+                    mp.heading[i] = c.heading_out if c_idx in finished_corners else c.heading_in
+
+            k_state = 1.0
+            stand = 0.0
+            stride = 1.0
+            advance_phase = True
+            move = True
+
+            if state == "DELAY":
+                stand = 1.0
+                k_state = 0.0
+                advance_phase = False
+                move = False
+                counter += 1
+                if counter >= delay:
+                    state, counter, ramp_len, ramp_stand0 = "RAMP", 0, (ease_in or resume_len), 1.0
+                    ramp_from_turn = False
+            elif state == "RAMP":
+                a = _quintic(counter / float(max(1, ramp_len)))
+                stand = ramp_stand0 * (1.0 - a)
+                k_state = max(a, 0.02)
+                stride = a if ramp_from_turn else 1.0
+                counter += 1
+                if counter > ramp_len:
+                    state = "WALK"
+            elif state == "HOLD":
+                if hold_stop is not None and hold_stop["kind"] == "PAUSE":
+                    eff_settle = min(settle_len, max(1, hold_stop["hold"] // 2))
                 else:
-                    state = "HOLD"
-            cur_d = new_d
+                    eff_settle = settle_len
+                a_hold = _quintic(counter / float(eff_settle)) if eff_settle > 0 else 1.0
+                hold_stand = entry_stand + (1.0 - entry_stand) * a_hold
+                stand = hold_stand
+                k_state = 0.0
+                advance_phase = False
+                move = False
+                counter += 1
+                if hold_stop is not None and hold_stop["kind"] == "PAUSE" and counter >= hold_stop["hold"]:
+                    state, counter, ramp_len, ramp_stand0 = "RAMP", 0, resume_len, hold_stand
+                    ramp_from_turn = False
+            elif state == "TURN":
+                c = hold_stop["corner"]
+                a = _quintic(counter / float(max(1, hold_stop["hold"])))
+                mp.heading[i] = c.heading_in + c.angle * a
+                stride = 0.0
+                k_state = 0.0
+                move = False
+                counter += 1
+                if counter >= hold_stop["hold"]:
+                    finished_corners.add(corners.index(c))
+                    state, counter, ramp_len, ramp_stand0 = "RAMP", 0, resume_len, 0.0
+                    ramp_from_turn = True
 
-    return plan
+            k_brake = 1.0
+            next_stop = stops[stop_ptr] if stop_ptr < len(stops) else None
+            if move and next_stop is not None:
+                brake = brake_user
+                if next_stop["kind"] == "TURN":
+                    brake = max(brake, 0.45)
+                r = next_stop["d"] - d_now
+                if brake > 1e-4 and r < brake:
+                    k_brake = max(0.12, math.sqrt(max(0.0, r) / brake))
+                    if next_stop["kind"] == "TURN":
+                        stride = min(stride, k_brake)
+
+            mp.stand_w[i] = stand
+            mp.stride_f[i] = stride
+
+            phi_now = phi
+            cadence_k = math.sqrt(max(0.0, k_state * k_brake))
+            inv_period = sum(
+                w[g] * gait_list[g][1].fps / float(gait_list[g][1].period) for g in range(n_g)
+            )
+            if state == "TURN":
+                phi += speed_vals[i] * inv_period * dt
+            elif advance_phase:
+                phi += spd * cadence_k * inv_period * dt
+
+            if move:
+                v_inst = 0.0
+                for g in range(n_g):
+                    if w[g] > 1e-5:
+                        ana = gait_list[g][1]
+                        u = (phi_now * ana.period) % float(ana.period)
+                        i0 = int(math.floor(u))
+                        i1 = min(ana.period, i0 + 1)
+                        fr = u - i0
+                        v_inst += w[g] * (ana.v_char[i0] * (1.0 - fr) + ana.v_char[i1] * fr)
+                v_world = max(0.01, v_inst * spd) * k_state * k_brake
+                new_d = cur_d + v_world * dt
+                if next_stop is not None and new_d >= next_stop["d"]:
+                    new_d = next_stop["d"]
+                    stop_ptr += 1
+                    hold_stop = next_stop
+                    entry_stand = stand
+                    counter = 0
+                    state = "TURN" if next_stop["kind"] == "TURN" else "HOLD"
+                cur_d = new_d
+
+        return mp
+
+    if setup.timing_mode == "FIT_RANGE":
+        target_end = end_d if end_d is not None else L
+        if target_end <= start_offset + 1e-4 or n <= 1:
+            return _simulate_motion(1.0)
+        lo, hi = 0.002, 200.0
+        for _ in range(20):
+            mid = 0.5 * (lo + hi)
+            cand = _simulate_motion(mid)
+            if cand.dist[-1] < target_end - 1e-3:
+                lo = mid
+            else:
+                hi = mid
+        return _simulate_motion(hi)
+
+    return _simulate_motion(1.0)
+

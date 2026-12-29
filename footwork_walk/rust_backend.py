@@ -153,6 +153,8 @@ def _configure_signatures(lib: CDLL) -> None:
         c_double,
         c_double,
         c_double,
+        c_double,
+        c_double,
         c_int32,
         c_int32,
         c_int32,
@@ -178,6 +180,9 @@ def _configure_signatures(lib: CDLL) -> None:
         c_double,
         c_double,
         c_int32,
+        c_double,
+        c_double,
+        c_double,
         c_double,
         c_double,
         c_double,
@@ -444,6 +449,14 @@ def ensure_terrain_cached(
         if cached is not None and cached[0] == fast_sig and lib.fw_terrain_has(c_uint64(cached[1])):
             return cached[1], fast_sig
 
+    if depsgraph is None and not no_mods:
+        try:
+            import bpy
+
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+        except Exception:
+            depsgraph = None
+
     if depsgraph is not None:
         try:
             obj_eval = ground_obj.evaluated_get(depsgraph)
@@ -651,6 +664,8 @@ def synthesize_generic_cycle_rust(
     foot_phases: Sequence[float],
     rest_world: np.ndarray,
     parent_offsets: np.ndarray,
+    crouch_offset: float = 0.0,
+    spine_twist_amount: float = 1.0,
 ) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """Synthesize procedural generic biped/quadruped cycle in Rust.
 
@@ -684,6 +699,8 @@ def synthesize_generic_cycle_rust(
         c_double(step_h),
         c_double(bob_amp),
         c_double(sway_amp),
+        c_double(crouch_offset),
+        c_double(spine_twist_amount),
         c_int32(n_feet),
         c_int32(n_poles),
         c_int32(1 if has_pelvis else 0),
@@ -729,6 +746,9 @@ def synthesize_rigify_cycle_rust(
     rest_world_22: np.ndarray,
     has_bone_22: Sequence[int],
     rot_modes_22: Sequence[int],
+    crouch_offset: float = 0.0,
+    spine_twist_amount: float = 1.0,
+    elbow_bend_deg: float = 0.0,
 ) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """Synthesize full 22-bone Rigify Human biomechanical walk cycle in Rust.
 
@@ -764,6 +784,9 @@ def synthesize_rigify_cycle_rust(
         c_double(user_lean_deg),
         c_double(step_width_off),
         c_double(toe_out_deg),
+        c_double(crouch_offset),
+        c_double(spine_twist_amount),
+        c_double(elbow_bend_deg),
         c_double(leg_len),
         c_double(rest_leg_span),
         c_double(neck_follow),

@@ -213,6 +213,8 @@ pub unsafe extern "C" fn fw_synthesize_generic_cycle(
     step_h: f64,
     bob_amp: f64,
     sway_amp: f64,
+    crouch_offset: f64,
+    spine_twist_amount: f64,
     n_feet: i32,
     n_poles: i32,
     has_pelvis: i32,
@@ -259,6 +261,7 @@ pub unsafe extern "C" fn fw_synthesize_generic_cycle(
 
         let (basis, world) = synthesize_generic_cycle(
             arm_world, fwd_world, duty, pitch_amp, cf, stride, step_h, bob_amp, sway_amp,
+            crouch_offset, spine_twist_amount,
             nf, np, hp, pelvis_follows_root != 0, &ffr, &pfr, &pfi, fph, &rw, &po,
         );
         let out_b = slice::from_raw_parts_mut(out_basis_ptr, nb * (cf + 1) * 16);
@@ -293,6 +296,9 @@ pub unsafe extern "C" fn fw_synthesize_rigify_cycle(
     user_lean_deg: f64,
     step_width_off: f64,
     toe_out_deg: f64,
+    crouch_offset: f64,
+    spine_twist_amount: f64,
+    elbow_bend_deg: f64,
     leg_len: f64,
     rest_leg_span: f64,
     neck_follow: f64,
@@ -331,7 +337,8 @@ pub unsafe extern "C" fn fw_synthesize_rigify_cycle(
         let (basis, tracked_w) = synthesize_rigify_cycle(
             arm_world, fwd_world, preset_id, cf, user_stride, user_step_h, user_bob, user_sway,
             arm_mode, arm_swing_mult, arm_spread_deg, roll_mult, user_lean_deg, step_width_off,
-            toe_out_deg, leg_len, rest_leg_span, neck_follow, head_follow, fk_limb_follow_l,
+            toe_out_deg, crouch_offset, spine_twist_amount, elbow_bend_deg,
+            leg_len, rest_leg_span, neck_follow, head_follow, fk_limb_follow_l,
             fk_limb_follow_r, hik_follows_torso_l != 0, hik_follows_torso_r != 0, &rw, &hb, &rm,
         );
         let out_b = slice::from_raw_parts_mut(out_basis_ptr, 22 * (cf + 1) * 16);
@@ -610,7 +617,7 @@ pub unsafe extern "C" fn fw_solve_walk(
             Vec::new()
         };
 
-        let fp = slice::from_raw_parts(f64_params_ptr, 22);
+        let fp = slice::from_raw_parts(f64_params_ptr, 24);
         let ip = slice::from_raw_parts(i32_params_ptr, 16);
 
         let exact_bake = (ip[15] & 2) != 0 || bone_specs.iter().any(|b| b.space_mode == 2);
@@ -636,6 +643,7 @@ pub unsafe extern "C" fn fw_solve_walk(
         // 10: head_look_into_turns, 11: preserve_foot_roll, 12: ground_mode, 13: stair_mode,
         // 14: turn_in_place, 15: prevent_foot_collision (bit0) | exact_depsgraph_bake (bit1)
         let prevent_coll = (ip[15] & 1) != 0;
+        let variation_seed = ((ip[15] >> 2) & 0xFFFF) as u32;
 
         let (raw_slide, steps, markers) = solve_walk(
             &sampler,
@@ -688,6 +696,9 @@ pub unsafe extern "C" fn fw_solve_walk(
             fp[18],
             prevent_coll,
             fp[19],
+            fp[21],
+            fp[22],
+            variation_seed,
             exact_bake,
             fp[20],
             &us_rows,
@@ -805,6 +816,7 @@ mod tests {
         ];
         let (_basis, sworld) = synthesize_generic_cycle(
             Mat4::IDENTITY, Vec3::new(0.0, -1.0, 0.0), 0.60, 0.14, 24, 0.72, 0.14, 0.03, 0.025,
+            0.0, 1.0,
             2, 0, false, false, &[true, true], &[], &[], &[0.0, 0.5], &rest_world, &po,
         );
         let gd = analyze_cycle(
@@ -834,6 +846,7 @@ mod tests {
             &frames, 24.0, true, false, &speed_vals, &facing_vals, &look_pts, &look_infl,
             false, 80.0, true, 0.0, 0.0, 8, 0.0, 0, 0, 0.85, true, 0.14, false, 0.0, true, true,
             1.0, true, 2, 1.0, true, 0.04, 0.25, 0.6, false, 70.0, 120.0, 0.0, 0.0, 0.0, 0.05, true, 0.13,
+            0.0, 0.0, 1,
             false, 1.7, &[], &[], &mut out_coords, &mut out_active, &mut out_w, &mut out_dist,
         );
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

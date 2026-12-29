@@ -46,6 +46,136 @@ def _on_gait_param_changed(self, context: bpy.types.Context) -> None:
         live_handlers.schedule_or_solve_setup(scene, self, regen_gait=True)
 
 
+def _owner_setup_of_foot_slot(slot) -> "FootWorkRigSetup | None":
+    try:
+        path = slot.path_from_id()
+        owner_path = path.rsplit(".foot_bones", 1)[0]
+        return slot.id_data.path_resolve(owner_path)
+    except Exception:
+        return None
+
+
+def _on_overlay_changed(self, context: bpy.types.Context) -> None:
+    from . import live_handlers
+
+    live_handlers.tag_redraw_all_views()
+
+
+def _on_prefs_samples_changed(self, context: bpy.types.Context) -> None:
+    from . import live_handlers
+
+    if live_handlers.is_solving():
+        return
+    scene = context.scene if context is not None else bpy.context.scene
+    if scene is None:
+        return
+    state = getattr(scene, "footwork_state", None)
+    if state is None:
+        return
+    for s in state.setups:
+        if s.live_update and s.armature_object is not None and s.path_object is not None and s.source_action is not None:
+            live_handlers.schedule_or_solve_setup(scene, s)
+    live_handlers.tag_redraw_all_views()
+
+
+def _on_foot_slot_changed(self, context: bpy.types.Context) -> None:
+    setup = _owner_setup_of_foot_slot(self)
+    if setup is None or not getattr(setup, "live_update", False):
+        return
+    from . import footwork_solver, live_handlers
+
+    if live_handlers.is_solving():
+        return
+    if setup.armature_object is not None:
+        footwork_solver.invalidate_rig_cache(setup.armature_object.name)
+    scene = context.scene if context is not None else bpy.context.scene
+    if scene is not None and setup.armature_object is not None and setup.path_object is not None:
+        live_handlers.schedule_or_solve_setup(scene, setup, regen_gait=True)
+
+
+def _on_rig_mapping_changed(self, context: bpy.types.Context) -> None:
+    if not getattr(self, "live_update", False):
+        return
+    from . import footwork_solver, live_handlers
+
+    if live_handlers.is_solving():
+        return
+    if self.armature_object is not None:
+        footwork_solver.invalidate_rig_cache(self.armature_object.name)
+    scene = context.scene if context is not None else bpy.context.scene
+    if scene is not None and self.armature_object is not None and self.path_object is not None:
+        live_handlers.schedule_or_solve_setup(scene, self, regen_gait=True)
+
+
+def _on_armature_changed(self, context: bpy.types.Context) -> None:
+    from . import footwork_solver, live_handlers, rig_analyzer
+
+    if live_handlers.is_solving():
+        return
+    arm = self.armature_object
+    if arm is None or arm.type != "ARMATURE":
+        return
+    pbs = arm.pose.bones
+    need_detect = (
+        not self.root_bone
+        or self.root_bone not in pbs
+        or len(self.foot_bones) == 0
+        or any(s.bone_name not in pbs for s in self.foot_bones)
+    )
+    live_handlers.push_suppress()
+    try:
+        if need_detect:
+            det = rig_analyzer.auto_detect_rig_controls(arm)
+            if det.get("root") is not None:
+                self.root_bone = det["root"].name
+            if det.get("pelvis") is not None and det["pelvis"] != det.get("root"):
+                self.pelvis_bone = det["pelvis"].name
+            if det.get("feet"):
+                self.foot_bones.clear()
+                for fpb in det["feet"]:
+                    slot = self.foot_bones.add()
+                    slot.bone_name = fpb.name
+                self.active_foot_index = 0
+        footwork_solver.invalidate_rig_cache(arm.name)
+    finally:
+        live_handlers.pop_suppress()
+    if self.live_update and self.path_object is not None:
+        scene = context.scene if context is not None else bpy.context.scene
+        if scene is not None:
+            live_handlers.schedule_or_solve_setup(scene, self, regen_gait=True)
+
+
+def _on_source_action_changed(self, context: bpy.types.Context) -> None:
+    from . import footwork_solver, live_handlers
+
+    if live_handlers.is_solving():
+        return
+    if self.armature_object is not None:
+        footwork_solver.invalidate_rig_cache(self.armature_object.name)
+    _on_live_param_changed(self, context)
+
+
+def _on_live_update_toggled(self, context: bpy.types.Context) -> None:
+    from . import live_handlers
+
+    if self.live_update and not live_handlers.is_solving():
+        if self.armature_object is not None and self.path_object is not None and self.source_action is not None:
+            scene = context.scene if context is not None else bpy.context.scene
+            if scene is not None:
+                live_handlers.schedule_or_solve_setup(scene, self)
+    live_handlers.tag_redraw_all_views()
+
+
+def _on_sync_crowd_toggled(self, context: bpy.types.Context) -> None:
+    from . import live_handlers
+
+    if self.sync_crowd_live and self.live_update and not live_handlers.is_solving():
+        if self.armature_object is not None and self.path_object is not None and self.source_action is not None:
+            scene = context.scene if context is not None else bpy.context.scene
+            if scene is not None:
+                live_handlers.schedule_or_solve_setup(scene, self)
+
+
 class FootWorkFootSlot(bpy.types.PropertyGroup):
     """Single foot/hoof/paw IK target bone slot."""
 
@@ -53,6 +183,7 @@ class FootWorkFootSlot(bpy.types.PropertyGroup):
         name="Bone",
         description="Name of the IK foot/hoof/paw bone on the armature",
         default="",
+        update=_on_foot_slot_changed,
     )
 
 
@@ -108,7 +239,7 @@ def _on_event_changed(self, context: bpy.types.Context) -> None:
 class FootWorkPathEvent(bpy.types.PropertyGroup):
     """Pause / speed / gait / facing marker placed at a position along the walk path."""
 
-    label: bpy.props.StringProperty(name="Label", default="")
+    label: bpy.props.StringProperty(name="Label", default="", update=_on_overlay_changed)
     enabled: bpy.props.BoolProperty(name="Enabled", default=True, update=_on_event_changed)
     event_type: bpy.props.EnumProperty(
         name="Type",
@@ -195,6 +326,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         name="Armature",
         type=bpy.types.Object,
         poll=_poll_armature,
+        update=_on_armature_changed,
     )
     path_object: bpy.props.PointerProperty(
         name="Path Curve",
@@ -212,7 +344,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         name="Source Walk Action",
         type=bpy.types.Action,
         description="Original walk cycle action preserved non-destructively",
-        update=_on_live_param_changed,
+        update=_on_source_action_changed,
     )
     solved_action: bpy.props.PointerProperty(
         name="Solved Walk Action",
@@ -224,11 +356,13 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         name="Root Bone",
         description="Master root or hips bone moved along the path",
         default="",
+        update=_on_rig_mapping_changed,
     )
     pelvis_bone: bpy.props.StringProperty(
         name="Pelvis / Torso",
         description="Optional pelvis/torso bone for hip bob, sway, and reach checking",
         default="",
+        update=_on_rig_mapping_changed,
     )
     foot_bones: bpy.props.CollectionProperty(
         name="Feet / Hooves",
@@ -251,7 +385,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
             ("+X", "+X", "Character faces +X in Armature space"),
         ],
         default="AUTO",
-        update=_on_live_param_changed,
+        update=_on_rig_mapping_changed,
     )
 
     # Procedural gait settings
@@ -382,6 +516,57 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         min=-15.0,
         max=25.0,
         update=_on_gait_param_changed,
+    )
+    crouch_offset: bpy.props.FloatProperty(
+        name="Crouch / Posture Z",
+        description="Vertical posture adjustment (negative = crouch lower, positive = stand taller)",
+        default=0.0,
+        min=-0.45,
+        max=0.20,
+        unit="LENGTH",
+        update=_on_gait_param_changed,
+    )
+    spine_twist_amount: bpy.props.FloatProperty(
+        name="Hip / Spine Twist",
+        description="Multiplier on counter-rotating hip and chest yaw twist",
+        default=1.0,
+        min=0.0,
+        max=2.5,
+        update=_on_gait_param_changed,
+    )
+    elbow_bend_deg: bpy.props.FloatProperty(
+        name="Elbow Bend Offset (°)",
+        description="Additional base elbow bend angle for Rigify FK arms",
+        default=0.0,
+        min=-30.0,
+        max=80.0,
+        update=_on_gait_param_changed,
+    )
+    ground_offset: bpy.props.FloatProperty(
+        name="Ground Height Offset",
+        description="Vertical clearance offset applied to feet and body (useful for thick shoes or carpets)",
+        default=0.0,
+        min=-2.0,
+        max=2.0,
+        unit="LENGTH",
+        update=_on_live_param_changed,
+    )
+    organic_variation: bpy.props.FloatProperty(
+        name="Organic Variation",
+        description="Subtle deterministic foot placement and yaw micro-variation so steps feel human",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_live_param_changed,
+    )
+    variation_seed: bpy.props.IntProperty(
+        name="Variation Seed",
+        description="Seed controlling deterministic organic footstep variation",
+        default=1,
+        min=0,
+        max=10000,
+        update=_on_live_param_changed,
     )
 
     # Source cycle range & contact detection
@@ -784,6 +969,7 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         name="Sync Crowd Live",
         description="Propagate live gait and path updates to crowd siblings in real time",
         default=True,
+        update=_on_sync_crowd_toggled,
     )
 
     use_nla_layer: bpy.props.BoolProperty(
@@ -803,11 +989,13 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         name="Live Path Update",
         description="Automatically re-solve walk whenever the path curve is edited",
         default=True,
+        update=_on_live_update_toggled,
     )
     show_footstep_overlay: bpy.props.BoolProperty(
         name="Show Footstep Overlay",
         description="Display solved footstep anchors in the 3D Viewport",
         default=True,
+        update=_on_overlay_changed,
     )
 
     # Read-only diagnostics
@@ -833,6 +1021,7 @@ class FootWorkSceneState(bpy.types.PropertyGroup):
         name="Active Setup",
         default=0,
         min=0,
+        update=_on_overlay_changed,
     )
 
 
@@ -847,6 +1036,7 @@ class FootWorkPreferences(bpy.types.AddonPreferences):
         default=64,
         min=16,
         max=256,
+        update=_on_prefs_samples_changed,
     )
     overlay_left_color: bpy.props.FloatVectorProperty(
         name="Left Step Color",
@@ -855,6 +1045,7 @@ class FootWorkPreferences(bpy.types.AddonPreferences):
         default=(0.15, 0.85, 0.95, 0.85),
         min=0.0,
         max=1.0,
+        update=_on_overlay_changed,
     )
     overlay_right_color: bpy.props.FloatVectorProperty(
         name="Right Step Color",
@@ -863,6 +1054,7 @@ class FootWorkPreferences(bpy.types.AddonPreferences):
         default=(1.0, 0.55, 0.15, 0.85),
         min=0.0,
         max=1.0,
+        update=_on_overlay_changed,
     )
 
     def draw(self, context: bpy.types.Context) -> None:

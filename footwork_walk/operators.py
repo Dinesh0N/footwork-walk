@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+
 import bpy
 from mathutils import Vector
 
@@ -246,7 +248,7 @@ class FOOTWORK_OT_quick_walk_path(bpy.types.Operator):
             res = footwork_solver.solve_walk_on_path(
                 scene, setup, force_reanalyze=False
             )
-            live_handlers.record_setup_signatures(setup)
+            live_handlers.record_setup_signatures(setup, scene=scene)
         except Exception as exc:
             self.report({"ERROR"}, f"FootWork solve failed: {exc}")
             return {"CANCELLED"}
@@ -288,12 +290,18 @@ class FOOTWORK_OT_assign_from_selection(bpy.types.Operator):
             return {"CANCELLED"}
 
         setup = properties.find_or_create_setup(context.scene, arm_obj)
-        setup.root_bone = root_pb.name
-        _populate_feet_collection(setup, foot_pbs)
-        det = rig_analyzer.auto_detect_rig_controls(arm_obj)
-        if det.get("pelvis") is not None and det["pelvis"] != root_pb:
-            setup.pelvis_bone = det["pelvis"].name
-        footwork_solver.invalidate_rig_cache(arm_obj.name)
+        live_handlers.push_suppress()
+        try:
+            setup.root_bone = root_pb.name
+            _populate_feet_collection(setup, foot_pbs)
+            det = rig_analyzer.auto_detect_rig_controls(arm_obj)
+            if det.get("pelvis") is not None and det["pelvis"] != root_pb:
+                setup.pelvis_bone = det["pelvis"].name
+            footwork_solver.invalidate_rig_cache(arm_obj.name)
+        finally:
+            live_handlers.pop_suppress()
+        if setup.live_update and setup.path_object is not None:
+            live_handlers.schedule_or_solve_setup(context.scene, setup, regen_gait=True)
         setup.status_message = f"Assigned root '{root_pb.name}' + {len(foot_pbs)} feet"
         self.report({"INFO"}, setup.status_message)
         return {"FINISHED"}
@@ -328,11 +336,17 @@ class FOOTWORK_OT_auto_detect_rig(bpy.types.Operator):
             return {"CANCELLED"}
 
         setup = properties.find_or_create_setup(context.scene, arm_obj)
-        setup.root_bone = det["root"].name
-        setup.pelvis_bone = det["pelvis"].name if det["pelvis"] is not None else ""
-        _populate_feet_collection(setup, det["feet"])
-        _auto_fit_gait_scale(arm_obj, setup)
-        footwork_solver.invalidate_rig_cache(arm_obj.name)
+        live_handlers.push_suppress()
+        try:
+            setup.root_bone = det["root"].name
+            setup.pelvis_bone = det["pelvis"].name if det["pelvis"] is not None else ""
+            _populate_feet_collection(setup, det["feet"])
+            _auto_fit_gait_scale(arm_obj, setup)
+            footwork_solver.invalidate_rig_cache(arm_obj.name)
+        finally:
+            live_handlers.pop_suppress()
+        if setup.live_update and setup.path_object is not None:
+            live_handlers.schedule_or_solve_setup(context.scene, setup, regen_gait=True)
         setup.status_message = (
             f"Detected '{setup.root_bone}' + {len(det['feet'])} IK feet"
         )
@@ -355,17 +369,23 @@ class FOOTWORK_OT_add_foot_slot(bpy.types.Operator):
         setup = properties.get_active_setup(context.scene)
         if setup is None:
             return {"CANCELLED"}
-        slot = setup.foot_bones.add()
-        if (
-            context.mode == "POSE"
-            and context.active_pose_bone is not None
-            and context.active_object == setup.armature_object
-        ):
-            slot.bone_name = context.active_pose_bone.name
-        setup.active_foot_index = len(setup.foot_bones) - 1
-        footwork_solver.invalidate_rig_cache(
-            setup.armature_object.name if setup.armature_object else None
-        )
+        live_handlers.push_suppress()
+        try:
+            slot = setup.foot_bones.add()
+            if (
+                context.mode == "POSE"
+                and context.active_pose_bone is not None
+                and context.active_object == setup.armature_object
+            ):
+                slot.bone_name = context.active_pose_bone.name
+            setup.active_foot_index = len(setup.foot_bones) - 1
+            footwork_solver.invalidate_rig_cache(
+                setup.armature_object.name if setup.armature_object else None
+            )
+        finally:
+            live_handlers.pop_suppress()
+        if setup.live_update and setup.path_object is not None and setup.armature_object is not None:
+            live_handlers.schedule_or_solve_setup(context.scene, setup, regen_gait=True)
         return {"FINISHED"}
 
 
@@ -385,12 +405,18 @@ class FOOTWORK_OT_remove_foot_slot(bpy.types.Operator):
         setup = properties.get_active_setup(context.scene)
         if setup is None or len(setup.foot_bones) == 0:
             return {"CANCELLED"}
-        idx = max(0, min(setup.active_foot_index, len(setup.foot_bones) - 1))
-        setup.foot_bones.remove(idx)
-        setup.active_foot_index = max(0, min(idx, len(setup.foot_bones) - 1))
-        footwork_solver.invalidate_rig_cache(
-            setup.armature_object.name if setup.armature_object else None
-        )
+        live_handlers.push_suppress()
+        try:
+            idx = max(0, min(setup.active_foot_index, len(setup.foot_bones) - 1))
+            setup.foot_bones.remove(idx)
+            setup.active_foot_index = max(0, min(idx, len(setup.foot_bones) - 1))
+            footwork_solver.invalidate_rig_cache(
+                setup.armature_object.name if setup.armature_object else None
+            )
+        finally:
+            live_handlers.pop_suppress()
+        if setup.live_update and setup.path_object is not None and setup.armature_object is not None and len(setup.foot_bones) > 0:
+            live_handlers.schedule_or_solve_setup(context.scene, setup, regen_gait=True)
         return {"FINISHED"}
 
 
@@ -425,7 +451,7 @@ class FOOTWORK_OT_generate_procedural_cycle(bpy.types.Operator):
             footwork_solver.invalidate_rig_cache(setup.armature_object.name)
             if setup.path_object is not None:
                 footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=True)
-                live_handlers.record_setup_signatures(setup)
+                live_handlers.record_setup_signatures(setup, scene=bpy.context.scene)
         except Exception as exc:
             self.report({"ERROR"}, f"Procedural gait failed: {exc}")
             return {"CANCELLED"}
@@ -470,7 +496,7 @@ class FOOTWORK_OT_update_walk_path(bpy.types.Operator):
                 force_reanalyze=True,
                 exact_depsgraph_bake=self.exact_depsgraph_bake,
             )
-            live_handlers.record_setup_signatures(setup)
+            live_handlers.record_setup_signatures(setup, scene=bpy.context.scene)
         except Exception as exc:
             self.report({"ERROR"}, f"Update failed: {exc}")
             return {"CANCELLED"}
@@ -509,7 +535,7 @@ class FOOTWORK_OT_toggle_edit_path(bpy.types.Operator):
 
         if context.active_object == path_obj and context.mode == "EDIT_CURVE":
             bpy.ops.object.mode_set(mode="OBJECT")
-            for obj in context.scene.objects:
+            for obj in context.view_layer.objects:
                 obj.select_set(False)
             arm_obj.select_set(True)
             context.view_layer.objects.active = arm_obj
@@ -517,7 +543,7 @@ class FOOTWORK_OT_toggle_edit_path(bpy.types.Operator):
         else:
             if context.active_object is not None and context.mode != "OBJECT":
                 bpy.ops.object.mode_set(mode="OBJECT")
-            for obj in context.scene.objects:
+            for obj in context.view_layer.objects:
                 obj.select_set(False)
             path_obj.select_set(True)
             context.view_layer.objects.active = path_obj
@@ -582,7 +608,7 @@ class FOOTWORK_OT_bake_and_unlink(bpy.types.Operator):
                     msg = f"Baked & reduced keys ({before_k} -> {after_k})"
             setup.live_update = False
             setup.status_message = msg
-            live_handlers.record_setup_signatures(setup)
+            live_handlers.record_setup_signatures(setup, scene=bpy.context.scene)
 
             if self.unlink_setup:
                 state = scene.footwork_state
@@ -762,7 +788,7 @@ class FOOTWORK_OT_add_path_event(bpy.types.Operator):
                 and setup.source_action is not None
             ):
                 footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
-                live_handlers.record_setup_signatures(setup)
+                live_handlers.record_setup_signatures(setup, scene=bpy.context.scene)
         except Exception as exc:
             self.report({"ERROR"}, f"Add event failed: {exc}")
             return {"CANCELLED"}
@@ -803,7 +829,7 @@ class FOOTWORK_OT_remove_path_event(bpy.types.Operator):
                 and setup.source_action is not None
             ):
                 footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
-                live_handlers.record_setup_signatures(setup)
+                live_handlers.record_setup_signatures(setup, scene=bpy.context.scene)
         finally:
             live_handlers._IS_SOLVING = prev_solving
 
@@ -837,6 +863,13 @@ class FOOTWORK_OT_move_path_event(bpy.types.Operator):
         if 0 <= target < len(setup.path_events):
             setup.path_events.move(idx, target)
             setup.active_event_index = target
+            if (
+                setup.live_update
+                and setup.armature_object is not None
+                and setup.path_object is not None
+                and setup.source_action is not None
+            ):
+                live_handlers.schedule_or_solve_setup(context.scene, setup)
         return {"FINISHED"}
 
 
@@ -974,7 +1007,7 @@ class FOOTWORK_OT_update_all_setups(bpy.types.Operator):
                 ):
                     continue
                 footwork_solver.solve_walk_on_path(scene, s, force_reanalyze=False)
-                live_handlers.record_setup_signatures(s)
+                live_handlers.record_setup_signatures(s, scene=scene)
                 solved += 1
         except Exception as exc:
             self.report({"ERROR"}, f"Update all failed: {exc}")
@@ -1000,18 +1033,27 @@ def _resolve_curve_and_setup(context: bpy.types.Context):
 
 
 def _resolve_after_curve_edit(scene: bpy.types.Scene, setup, curve_obj: bpy.types.Object) -> None:
-    if (
-        setup is not None
-        and setup.path_object == curve_obj
-        and setup.armature_object is not None
-        and setup.source_action is not None
-    ):
-        live_handlers.push_suppress()
-        try:
-            footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
-            live_handlers.record_setup_signatures(setup)
-        finally:
-            live_handlers.pop_suppress()
+    state = getattr(scene, "footwork_state", None)
+    if state is None:
+        return
+    targets = [
+        s
+        for s in state.setups
+        if s.path_object == curve_obj
+        and s.armature_object is not None
+        and s.source_action is not None
+        and (s == setup or s.live_update)
+    ]
+    if not targets:
+        return
+    live_handlers.push_suppress()
+    try:
+        for s in targets:
+            footwork_solver.solve_walk_on_path(scene, s, force_reanalyze=False)
+            live_handlers.record_setup_signatures(s, scene=scene)
+    finally:
+        live_handlers.pop_suppress()
+    live_handlers.tag_redraw_all_views()
 
 
 class FOOTWORK_OT_make_override_and_walk(bpy.types.Operator):
@@ -1052,7 +1094,7 @@ class FOOTWORK_OT_make_override_and_walk(bpy.types.Operator):
             live_handlers.push_suppress()
             try:
                 footwork_solver.solve_walk_on_path(context.scene, setup, force_reanalyze=False)
-                live_handlers.record_setup_signatures(setup)
+                live_handlers.record_setup_signatures(setup, scene=bpy.context.scene)
             finally:
                 live_handlers.pop_suppress()
             self.report({"INFO"}, f"Override ready: solved walk for '{arm_obj.name}'.")
@@ -1084,7 +1126,7 @@ class FOOTWORK_OT_push_to_nla(bpy.types.Operator):
         try:
             setup.use_nla_layer = True
             footwork_solver.solve_walk_on_path(context.scene, setup, force_reanalyze=False)
-            live_handlers.record_setup_signatures(setup)
+            live_handlers.record_setup_signatures(setup, scene=bpy.context.scene)
         except Exception as exc:
             self.report({"ERROR"}, f"Push to NLA failed: {exc}")
             return {"CANCELLED"}
@@ -1351,6 +1393,705 @@ class FOOTWORK_OT_smooth_path(bpy.types.Operator):
         return {"FINISHED"}
 
 
+_STYLE_PRESETS = {
+    "CASUAL": {
+        "gait_preset": "BIPED_WALK",
+        "cycle_frames": 26,
+        "stride_length": 0.68,
+        "step_height": 0.12,
+        "hip_bob": 0.028,
+        "hip_sway": 0.024,
+        "crouch_offset": 0.0,
+        "spine_twist_amount": 1.0,
+        "elbow_bend_deg": 0.0,
+        "arm_swing_amount": 0.95,
+        "arm_spread_deg": 9.0,
+        "foot_roll_amount": 1.0,
+        "torso_lean_deg": 2.0,
+        "step_width_offset": 0.0,
+        "toe_out_deg": 5.0,
+        "step_impact_weight": 0.15,
+        "speed_scale": 1.0,
+    },
+    "ENERGETIC": {
+        "gait_preset": "BIPED_WALK",
+        "cycle_frames": 20,
+        "stride_length": 0.82,
+        "step_height": 0.15,
+        "hip_bob": 0.038,
+        "hip_sway": 0.022,
+        "crouch_offset": 0.0,
+        "spine_twist_amount": 1.25,
+        "elbow_bend_deg": 14.0,
+        "arm_swing_amount": 1.35,
+        "arm_spread_deg": 8.0,
+        "foot_roll_amount": 1.15,
+        "torso_lean_deg": 5.0,
+        "step_width_offset": 0.0,
+        "toe_out_deg": 4.0,
+        "step_impact_weight": 0.20,
+        "speed_scale": 1.18,
+    },
+    "SNEAKY": {
+        "gait_preset": "BIPED_SNEAK",
+        "cycle_frames": 34,
+        "stride_length": 0.56,
+        "step_height": 0.16,
+        "hip_bob": 0.018,
+        "hip_sway": 0.030,
+        "crouch_offset": -0.10,
+        "spine_twist_amount": 0.85,
+        "elbow_bend_deg": 28.0,
+        "arm_swing_amount": 0.45,
+        "arm_spread_deg": 14.0,
+        "foot_roll_amount": 0.65,
+        "torso_lean_deg": 10.0,
+        "step_width_offset": 0.03,
+        "toe_out_deg": 8.0,
+        "step_impact_weight": 0.05,
+        "speed_scale": 0.72,
+    },
+    "HEAVY": {
+        "gait_preset": "BIPED_WALK",
+        "cycle_frames": 30,
+        "stride_length": 0.62,
+        "step_height": 0.10,
+        "hip_bob": 0.042,
+        "hip_sway": 0.040,
+        "crouch_offset": -0.04,
+        "spine_twist_amount": 0.75,
+        "elbow_bend_deg": 10.0,
+        "arm_swing_amount": 0.70,
+        "arm_spread_deg": 13.0,
+        "foot_roll_amount": 0.85,
+        "torso_lean_deg": 6.0,
+        "step_width_offset": 0.04,
+        "toe_out_deg": 7.0,
+        "step_impact_weight": 0.65,
+        "speed_scale": 0.82,
+    },
+    "STRUT": {
+        "gait_preset": "HUMAN_STRUT",
+        "cycle_frames": 24,
+        "stride_length": 0.78,
+        "step_height": 0.14,
+        "hip_bob": 0.036,
+        "hip_sway": 0.038,
+        "crouch_offset": 0.015,
+        "spine_twist_amount": 1.45,
+        "elbow_bend_deg": 8.0,
+        "arm_swing_amount": 1.40,
+        "arm_spread_deg": 10.0,
+        "foot_roll_amount": 1.20,
+        "torso_lean_deg": -1.5,
+        "step_width_offset": -0.02,
+        "toe_out_deg": 6.0,
+        "step_impact_weight": 0.15,
+        "speed_scale": 1.05,
+    },
+    "RUN": {
+        "gait_preset": "BIPED_RUN",
+        "cycle_frames": 16,
+        "stride_length": 1.05,
+        "step_height": 0.22,
+        "hip_bob": 0.055,
+        "hip_sway": 0.018,
+        "crouch_offset": -0.03,
+        "spine_twist_amount": 1.35,
+        "elbow_bend_deg": 48.0,
+        "arm_swing_amount": 1.55,
+        "arm_spread_deg": 7.0,
+        "foot_roll_amount": 1.25,
+        "torso_lean_deg": 11.0,
+        "step_width_offset": -0.01,
+        "toe_out_deg": 3.0,
+        "step_impact_weight": 0.35,
+        "speed_scale": 1.45,
+    },
+}
+
+_LENGTH_SCALED_PRESET_KEYS = {
+    "stride_length",
+    "step_height",
+    "hip_bob",
+    "hip_sway",
+    "crouch_offset",
+    "step_width_offset",
+}
+
+
+def _compute_rig_leg_scale(setup) -> float:
+    arm = getattr(setup, "armature_object", None)
+    if arm is None or arm.type != "ARMATURE":
+        return 1.0
+    mw = arm.matrix_world
+    pbs = arm.pose.bones
+    foot_zs = [
+        (mw @ pbs[s.bone_name].bone.head_local).z
+        for s in setup.foot_bones
+        if s.bone_name in pbs
+    ]
+    if not foot_zs:
+        return 1.0
+    min_foot_z = min(foot_zs)
+    hip_pb = pbs.get(setup.pelvis_bone) if setup.pelvis_bone else None
+    if hip_pb is None:
+        hip_pb = pbs.get("torso") or pbs.get("hips") or pbs.get("DEF-spine")
+    if hip_pb is None and setup.root_bone in pbs:
+        hip_pb = pbs[setup.root_bone]
+    if hip_pb is None:
+        return 1.0
+    rest_hip_z = (mw @ hip_pb.bone.head_local).z - min_foot_z
+    if rest_hip_z < 0.15:
+        return 1.0
+    return max(0.35, min(3.0, rest_hip_z / 0.98))
+
+
+class FOOTWORK_OT_apply_style_preset(bpy.types.Operator):
+    """Apply a 1-click walk style preset and immediately re-solve"""
+
+    bl_idname = "footwork.apply_style_preset"
+    bl_label = "Apply Walk Style Preset"
+    bl_options = {"REGISTER", "UNDO"}
+
+    style: bpy.props.EnumProperty(
+        name="Style",
+        items=[
+            ("CASUAL", "Casual", "Relaxed natural everyday walk"),
+            ("ENERGETIC", "Energetic", "Brisk purposeful walk with lively bounce and arm swing"),
+            ("SNEAKY", "Sneaky", "Low-crouch careful stealth walk"),
+            ("HEAVY", "Heavy", "Grounded heavy-footed walk with deep step impact"),
+            ("STRUT", "Strut", "Confident expressive hip-twist and arm swing strut"),
+            ("RUN", "Run", "Fast athletic run with flight phase and forward lean"),
+        ],
+        default="CASUAL",
+    )
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+        preset = _STYLE_PRESETS.get(self.style)
+        if preset is None:
+            return {"CANCELLED"}
+
+        leg_scale = _compute_rig_leg_scale(setup)
+        live_handlers.push_suppress()
+        try:
+            for key, val in preset.items():
+                if key in _LENGTH_SCALED_PRESET_KEYS:
+                    setattr(setup, key, float(val) * leg_scale)
+                else:
+                    setattr(setup, key, val)
+        finally:
+            live_handlers.pop_suppress()
+
+        if setup.path_object is not None:
+            live_handlers._solve_under_lock(context.scene, setup, regen_gait=True)
+        else:
+            procedural_gait.generate_procedural_walk_action(
+                context.scene, setup.armature_object, setup
+            )
+        live_handlers.tag_redraw_all_views()
+        self.report({"INFO"}, f"Applied '{self.style.title()}' walk style preset.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_reset_gait_defaults(bpy.types.Operator):
+    """Reset walk cycle and biomechanics sliders back to clean rig defaults"""
+
+    bl_idname = "footwork.reset_gait_defaults"
+    bl_label = "Reset Gait Defaults"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+
+        live_handlers.push_suppress()
+        try:
+            setup.gait_preset = "AUTO"
+            setup.cycle_frames = 24
+            setup.stride_length = 0.70
+            setup.step_height = 0.13
+            setup.hip_bob = 0.03
+            setup.hip_sway = 0.025
+            _auto_fit_gait_scale(setup.armature_object, setup)
+            setup.crouch_offset = 0.0
+            setup.spine_twist_amount = 1.0
+            setup.elbow_bend_deg = 0.0
+            setup.arm_swing_amount = 1.0
+            setup.arm_spread_deg = 9.0
+            setup.foot_roll_amount = 1.0
+            setup.torso_lean_deg = 2.5
+            setup.step_width_offset = 0.0
+            setup.toe_out_deg = 5.0
+            setup.step_impact_weight = 0.0
+            setup.organic_variation = 0.0
+            setup.speed_scale = 1.0
+        finally:
+            live_handlers.pop_suppress()
+
+        if setup.path_object is not None:
+            live_handlers._solve_under_lock(context.scene, setup, regen_gait=True)
+        else:
+            procedural_gait.generate_procedural_walk_action(
+                context.scene, setup.armature_object, setup
+            )
+        live_handlers.tag_redraw_all_views()
+        self.report({"INFO"}, "Reset gait & biomechanics to defaults.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_apply_path_preset(bpy.types.Operator):
+    """Replace the active walk path curve with a 1-click shape preset"""
+
+    bl_idname = "footwork.apply_path_preset"
+    bl_label = "Apply Path Shape Preset"
+    bl_options = {"REGISTER", "UNDO"}
+
+    shape: bpy.props.EnumProperty(
+        name="Shape",
+        items=[
+            ("LINE", "Line", "Straight walking line"),
+            ("S_CURVE", "S-Curve", "Smooth weaving S-curve"),
+            ("TURN_90", "90° Turn", "Smooth 90-degree corner turn"),
+            ("U_TURN", "U-Turn", "Wide U-turn returning opposite direction"),
+            ("CIRCLE", "Circle Loop", "Exact cyclic circular walk loop"),
+            ("FIGURE_8", "Figure-8 Loop", "Cyclic figure-8 walk loop"),
+        ],
+        default="S_CURVE",
+    )
+    scale: bpy.props.FloatProperty(
+        name="Size (m)",
+        description="Overall size/span of the path preset in meters",
+        default=6.0,
+        min=1.0,
+        max=200.0,
+        unit="LENGTH",
+    )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        curve_obj, setup = _resolve_curve_and_setup(context)
+        if curve_obj is None or curve_obj.data is None:
+            self.report({"ERROR"}, "No walk path curve found.")
+            return {"CANCELLED"}
+
+        restore_edit = getattr(curve_obj, "mode", "OBJECT") == "EDIT"
+        if restore_edit:
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+        try:
+            mw = curve_obj.matrix_world.copy()
+            mw_inv = mw.inverted()
+            up = Vector((0.0, 0.0, 1.0))
+
+            # Preserve current curve start point in world space
+            p0 = mw.translation.copy()
+            if curve_obj.data.splines:
+                sp0 = curve_obj.data.splines[0]
+                if sp0.type == "BEZIER" and len(sp0.bezier_points) > 0:
+                    p0 = mw @ sp0.bezier_points[0].co
+                elif len(sp0.points) > 0:
+                    p = sp0.points[0].co
+                    p0 = mw @ Vector((p.x, p.y, p.z))
+
+            # Preserve initial horizontal facing heading
+            fwd = Vector((0.0, -1.0, 0.0))
+            if setup is not None and setup.armature_object is not None:
+                arm = setup.armature_object
+                cached = footwork_solver._CYCLE_CACHE.get(arm.name)
+                if cached is not None:
+                    fv = cached.fwd_ref_world.copy()
+                    fv.z = 0.0
+                    if fv.length_squared > 1e-8:
+                        fwd = fv.normalized()
+                else:
+                    fv = arm.matrix_world.to_3x3() @ Vector((0.0, -1.0, 0.0))
+                    fv.z = 0.0
+                    if fv.length_squared > 1e-8:
+                        fwd = fv.normalized()
+            right = fwd.cross(up)
+            if right.length_squared < 1e-8:
+                right = Vector((1.0, 0.0, 0.0))
+            else:
+                right.normalize()
+
+            S = max(1.0, float(self.scale))
+            curve_obj.data.splines.clear()
+            spline = curve_obj.data.splines.new(type="BEZIER")
+
+            if self.shape == "CIRCLE":
+                R = max(1.0, 0.35 * S)
+                C = p0 + right * R
+                k = 0.55228475 * R
+                pts_spec = [
+                    (C - right * R, -fwd * k, fwd * k),
+                    (C + fwd * R, -right * k, right * k),
+                    (C + right * R, fwd * k, -fwd * k),
+                    (C - fwd * R, right * k, -right * k),
+                ]
+                spline.bezier_points.add(len(pts_spec) - 1)
+                spline.use_cyclic_u = True
+                for bp, (co_w, hl_off, hr_off) in zip(spline.bezier_points, pts_spec):
+                    bp.handle_left_type = "FREE"
+                    bp.handle_right_type = "FREE"
+                    bp.co = mw_inv @ co_w
+                    bp.handle_left = mw_inv @ (co_w + hl_off)
+                    bp.handle_right = mw_inv @ (co_w + hr_off)
+            else:
+                if self.shape == "LINE":
+                    pts_w = [p0, p0 + fwd * (0.5 * S), p0 + fwd * S]
+                    cyclic = False
+                elif self.shape == "S_CURVE":
+                    pts_w = [
+                        p0,
+                        p0 + fwd * (0.33 * S) + right * (0.24 * S),
+                        p0 + fwd * (0.67 * S) - right * (0.24 * S),
+                        p0 + fwd * S,
+                    ]
+                    cyclic = False
+                elif self.shape == "TURN_90":
+                    pts_w = [
+                        p0,
+                        p0 + fwd * (0.45 * S),
+                        p0 + fwd * (0.65 * S) + right * (0.20 * S),
+                        p0 + fwd * (0.65 * S) + right * (0.65 * S),
+                    ]
+                    cyclic = False
+                elif self.shape == "U_TURN":
+                    pts_w = [
+                        p0,
+                        p0 + fwd * (0.6 * S),
+                        p0 + fwd * (0.85 * S) + right * (0.25 * S),
+                        p0 + fwd * (0.6 * S) + right * (0.50 * S),
+                        p0 + right * (0.50 * S),
+                    ]
+                    cyclic = False
+                else:  # FIGURE_8
+                    R = max(1.0, 0.28 * S)
+                    pts_w = [
+                        p0,
+                        p0 + fwd * R + right * (0.8 * R),
+                        p0 + fwd * (2.0 * R),
+                        p0 + fwd * R - right * (0.8 * R),
+                        p0,
+                        p0 - fwd * R + right * (0.8 * R),
+                        p0 - fwd * (2.0 * R),
+                        p0 - fwd * R - right * (0.8 * R),
+                    ]
+                    cyclic = True
+
+                spline.bezier_points.add(len(pts_w) - 1)
+                spline.use_cyclic_u = cyclic
+                for bp, co_w in zip(spline.bezier_points, pts_w):
+                    bp.co = mw_inv @ co_w
+                    bp.handle_left_type = "AUTO"
+                    bp.handle_right_type = "AUTO"
+
+            curve_obj.data.update_tag()
+            _resolve_after_curve_edit(context.scene, setup, curve_obj)
+        finally:
+            if restore_edit and curve_obj.name in context.view_layer.objects:
+                context.view_layer.objects.active = curve_obj
+                bpy.ops.object.mode_set(mode="EDIT")
+
+        self.report({"INFO"}, f"Applied '{self.shape}' path preset.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_subdivide_path(bpy.types.Operator):
+    """Subdivide every segment of the walk path while preserving its exact shape"""
+
+    bl_idname = "footwork.subdivide_path"
+    bl_label = "Subdivide Walk Path"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        curve_obj, setup = _resolve_curve_and_setup(context)
+        if curve_obj is None or not curve_obj.data.splines:
+            self.report({"ERROR"}, "No walk path curve found.")
+            return {"CANCELLED"}
+
+        restore_edit = getattr(curve_obj, "mode", "OBJECT") == "EDIT"
+        if restore_edit:
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+        try:
+            total_new = 0
+            for spline in curve_obj.data.splines:
+                if spline.type == "BEZIER":
+                    bps = spline.bezier_points
+                    n = len(bps)
+                    if n < 2:
+                        continue
+                    cyclic = bool(spline.use_cyclic_u)
+                    n_segs = n if cyclic else (n - 1)
+                    old = [
+                        (
+                            bp.co.copy(),
+                            bp.handle_left.copy(),
+                            bp.handle_right.copy(),
+                            float(bp.tilt),
+                            float(bp.radius),
+                        )
+                        for bp in bps
+                    ]
+                    out_pts: list[list] = [
+                        [co.copy(), hl.copy(), hr.copy(), tilt, rad]
+                        for (co, hl, hr, tilt, rad) in old
+                    ]
+                    interleaved: list[list] = []
+                    for i in range(n_segs):
+                        j = (i + 1) % n
+                        p0, _hl0, p1, t0, r0 = out_pts[i]
+                        p3, p2, _hr3, t1, r1 = out_pts[j]
+                        # Exact De Casteljau subdivision at t = 0.5
+                        p01 = 0.5 * (p0 + p1)
+                        p12 = 0.5 * (p1 + p2)
+                        p23 = 0.5 * (p2 + p3)
+                        p012 = 0.5 * (p01 + p12)
+                        p123 = 0.5 * (p12 + p23)
+                        p0123 = 0.5 * (p012 + p123)
+                        out_pts[i][2] = p01
+                        out_pts[j][1] = p23
+                        interleaved.append(out_pts[i])
+                        interleaved.append(
+                            [p0123, p012, p123, 0.5 * (t0 + t1), 0.5 * (r0 + r1)]
+                        )
+                    if not cyclic:
+                        interleaved.append(out_pts[n - 1])
+                    bps.add(len(interleaved) - n)
+                    for bp in bps:
+                        bp.handle_left_type = "FREE"
+                        bp.handle_right_type = "FREE"
+                    for bp, (co, hl, hr, tilt, rad) in zip(bps, interleaved):
+                        bp.co = co
+                        bp.handle_left = hl
+                        bp.handle_right = hr
+                        bp.tilt = tilt
+                        bp.radius = rad
+                    total_new += len(interleaved)
+                else:
+                    pts = spline.points
+                    n = len(pts)
+                    if n < 2:
+                        continue
+                    cyclic = bool(spline.use_cyclic_u)
+                    n_segs = n if cyclic else (n - 1)
+                    old = [
+                        (pt.co.copy(), float(pt.tilt), float(pt.radius))
+                        for pt in pts
+                    ]
+                    interleaved_p = []
+                    for i in range(n_segs):
+                        j = (i + 1) % n
+                        c0, t0, r0 = old[i]
+                        c1, t1, r1 = old[j]
+                        interleaved_p.append((c0, t0, r0))
+                        cm = (
+                            0.5 * (c0[0] + c1[0]),
+                            0.5 * (c0[1] + c1[1]),
+                            0.5 * (c0[2] + c1[2]),
+                            0.5 * (c0[3] + c1[3]),
+                        )
+                        interleaved_p.append((cm, 0.5 * (t0 + t1), 0.5 * (r0 + r1)))
+                    if not cyclic:
+                        interleaved_p.append(old[n - 1])
+                    pts.add(len(interleaved_p) - n)
+                    for pt, (co, tilt, rad) in zip(pts, interleaved_p):
+                        pt.co = co
+                        pt.tilt = tilt
+                        pt.radius = rad
+                    total_new += len(interleaved_p)
+
+            curve_obj.data.update_tag()
+            _resolve_after_curve_edit(context.scene, setup, curve_obj)
+        finally:
+            if restore_edit and curve_obj.name in context.view_layer.objects:
+                context.view_layer.objects.active = curve_obj
+                bpy.ops.object.mode_set(mode="EDIT")
+
+        self.report({"INFO"}, f"Subdivided path ({total_new} control points).")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_toggle_cyclic_path(bpy.types.Operator):
+    """Toggle open/closed cyclic loop on the active walk path curve"""
+
+    bl_idname = "footwork.toggle_cyclic_path"
+    bl_label = "Toggle Loop Path"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        curve_obj, setup = _resolve_curve_and_setup(context)
+        if curve_obj is None or not curve_obj.data.splines:
+            self.report({"ERROR"}, "No walk path curve found.")
+            return {"CANCELLED"}
+        for spline in curve_obj.data.splines:
+            spline.use_cyclic_u = not bool(spline.use_cyclic_u)
+        is_cyclic = bool(curve_obj.data.splines[0].use_cyclic_u)
+        curve_obj.data.update_tag()
+        _resolve_after_curve_edit(context.scene, setup, curve_obj)
+        self.report(
+            {"INFO"},
+            f"Path '{curve_obj.name}' is now {'Cyclic Loop' if is_cyclic else 'Open Path'}.",
+        )
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_fit_timeline_to_path(bpy.types.Operator):
+    """Adjust timeline end frame to match the natural walk duration along the path"""
+
+    bl_idname = "footwork.fit_timeline_to_path"
+    bl_label = "Fit Timeline to Walk"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return (
+            setup is not None
+            and setup.armature_object is not None
+            and setup.path_object is not None
+            and setup.source_action is not None
+        )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        scene = context.scene
+        setup = properties.get_active_setup(scene)
+        if setup is None or setup.path_object is None:
+            return {"CANCELLED"}
+        try:
+            analysis = footwork_solver.analyze_source_cycle(scene, setup)
+            sampler = curve_sampler.CurveArcLengthSampler(
+                setup.path_object,
+                samples_per_segment=footwork_solver._get_samples_per_segment(),
+            )
+            stop_at_end = bool(setup.stop_at_end) and (not sampler.cyclic)
+            travel_dist = max(
+                0.1,
+                sampler.total_length
+                - float(setup.start_offset)
+                - (float(setup.end_offset) if stop_at_end else 0.0),
+            )
+            speed = max(0.1, float(analysis.avg_speed) * float(setup.speed_scale))
+            fps = float(scene.render.fps) / max(1.0, float(scene.render.fps_base))
+            pause_sum = sum(
+                int(ev.pause_frames)
+                for ev in setup.path_events
+                if ev.enabled and ev.event_type == "PAUSE"
+            )
+            walk_frames = (
+                int(math.ceil((travel_dist / speed) * fps))
+                + int(getattr(setup, "start_delay_frames", 0))
+                + int(round(0.5 * int(getattr(setup, "ease_in_frames", 0))))
+                + (int(setup.settle_frames) if stop_at_end else 0)
+                + pause_sum
+            )
+            walk_frames = max(12, walk_frames)
+            live_handlers.push_suppress()
+            try:
+                if setup.use_scene_frame_range:
+                    f_start = int(scene.frame_start)
+                    scene.frame_end = f_start + walk_frames
+                    f_end = scene.frame_end
+                else:
+                    f_start = int(setup.frame_start)
+                    setup.frame_end = f_start + walk_frames
+                    f_end = setup.frame_end
+                footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
+                live_handlers.record_setup_signatures(setup, scene=scene)
+            finally:
+                live_handlers.pop_suppress()
+        except Exception as exc:
+            self.report({"ERROR"}, f"Fit timeline failed: {exc}")
+            return {"CANCELLED"}
+
+        live_handlers.tag_redraw_all_views()
+        self.report({"INFO"}, f"Fit timeline range to frames {f_start}–{f_end}.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_remove_setup(bpy.types.Operator):
+    """Remove the active character setup from FootWork (keeps rig, curve, and actions)"""
+
+    bl_idname = "footwork.remove_setup"
+    bl_label = "Remove Setup"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        state = getattr(context.scene, "footwork_state", None)
+        return state is not None and len(state.setups) > 0
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        state = context.scene.footwork_state
+        if len(state.setups) == 0:
+            return {"CANCELLED"}
+        idx = max(0, min(state.active_setup_index, len(state.setups) - 1))
+        arm_obj = state.setups[idx].armature_object
+        arm_name = arm_obj.name if arm_obj is not None else None
+        state.setups.remove(idx)
+        state.active_setup_index = max(0, min(idx, len(state.setups) - 1))
+        if arm_name and not any(
+            s.armature_object is not None and s.armature_object.name == arm_name
+            for s in state.setups
+        ):
+            footwork_solver.invalidate_rig_cache(arm_name)
+        live_handlers.tag_redraw_all_views()
+        self.report({"INFO"}, "Removed FootWork setup entry.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_select_setup_target(bpy.types.Operator):
+    """Quickly select the active setup's armature rig or path curve"""
+
+    bl_idname = "footwork.select_setup_target"
+    bl_label = "Select Rig or Path"
+    bl_options = {"REGISTER", "UNDO"}
+
+    target: bpy.props.EnumProperty(
+        name="Target",
+        items=[("RIG", "Rig", "Select character armature in Pose Mode"), ("PATH", "Path", "Select walk path curve")],
+        default="RIG",
+    )
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None:
+            return {"CANCELLED"}
+        obj = setup.armature_object if self.target == "RIG" else setup.path_object
+        if obj is None or obj.name not in context.view_layer.objects:
+            self.report({"WARNING"}, f"Setup has no accessible {self.target.lower()} object.")
+            return {"CANCELLED"}
+        if context.active_object is not None and context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        for ob in context.view_layer.objects:
+            ob.select_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        if self.target == "RIG" and obj.type == "ARMATURE":
+            bpy.ops.object.mode_set(mode="POSE")
+        return {"FINISHED"}
+
+
 CLASSES = (
     FOOTWORK_OT_quick_walk_path,
     FOOTWORK_OT_assign_from_selection,
@@ -1374,5 +2115,13 @@ CLASSES = (
     FOOTWORK_OT_reverse_path,
     FOOTWORK_OT_snap_path_to_ground,
     FOOTWORK_OT_smooth_path,
+    FOOTWORK_OT_apply_style_preset,
+    FOOTWORK_OT_reset_gait_defaults,
+    FOOTWORK_OT_apply_path_preset,
+    FOOTWORK_OT_subdivide_path,
+    FOOTWORK_OT_toggle_cyclic_path,
+    FOOTWORK_OT_fit_timeline_to_path,
+    FOOTWORK_OT_remove_setup,
+    FOOTWORK_OT_select_setup_target,
     path_draw.FOOTWORK_OT_draw_walk_path,
 )

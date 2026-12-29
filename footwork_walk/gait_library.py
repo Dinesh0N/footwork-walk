@@ -46,6 +46,9 @@ def _variant_signature(arm_obj: bpy.types.Object, setup, preset: str) -> str:
             int(setup.cycle_frames),
             round(float(setup.hip_bob), 4),
             round(float(setup.hip_sway), 4),
+            round(float(getattr(setup, "crouch_offset", 0.0)), 4),
+            round(float(getattr(setup, "spine_twist_amount", 1.0)), 3),
+            round(float(getattr(setup, "elbow_bend_deg", 0.0)), 3),
             setup.rigify_arm_mode,
             round(float(setup.arm_swing_amount), 3),
             round(float(setup.arm_spread_deg), 3),
@@ -80,6 +83,7 @@ def ensure_variant_action(
     arm_obj: bpy.types.Object,
     setup,
     preset: str,
+    force_write_fcurves: bool = False,
 ) -> bpy.types.Action:
     """Generate (or reuse a cached) procedural cycle for ``preset`` without touching the source."""
     name = f"FW_Gait_{preset}_{arm_obj.name}"
@@ -92,7 +96,7 @@ def ensure_variant_action(
         slot = compat.find_object_slot(act, arm_obj)
         bag = compat.get_channelbag(act, slot)
         had_curves = bag is not None and len(bag.fcurves) > 0
-        if had_curves and act.get(_GAIT_SIG_PROP) == sig:
+        if had_curves and (not force_write_fcurves) and act.get(_GAIT_SIG_PROP) == sig:
             return act
 
     is_rigify = rig_analyzer.is_rigify_human_rig(arm_obj)
@@ -125,7 +129,7 @@ def ensure_variant_action(
             action_name=name,
             assign_as_source=False,
             prime_cache_name=f"{arm_obj.name}::PRESET:{preset}",
-            write_action_fcurves=(not had_curves),
+            write_action_fcurves=(force_write_fcurves or not had_curves),
         )
     finally:
         for key, val in saved.items():
@@ -145,8 +149,6 @@ def collect_gait_analyses(scene: bpy.types.Scene, setup, primary_analysis) -> li
     from . import footwork_solver
 
     result = [(PRIMARY_KEY, primary_analysis)]
-    if setup.timing_mode == "FIT_RANGE":
-        return result
 
     arm_obj = setup.armature_object
     seen = {PRIMARY_KEY}

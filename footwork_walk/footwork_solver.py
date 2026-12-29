@@ -512,6 +512,18 @@ def _build_analysis_cache_key(
     )
 
 
+def _get_samples_per_segment() -> int:
+    """Read curve arc-length resolution from FootWorkPreferences (fallback 64)."""
+    try:
+        addon = bpy.context.preferences.addons.get(__package__)
+        if addon is not None and hasattr(addon, "preferences"):
+            val = int(addon.preferences.default_samples_per_segment)
+            return max(16, min(256, val))
+    except Exception:
+        pass
+    return 64
+
+
 def analyze_source_cycle(
     scene: bpy.types.Scene,
     setup,
@@ -564,20 +576,32 @@ def analyze_source_cycle(
     if (
         source_action.get("_fw_fcurves_dirty")
         and getattr(source_action, "library", None) is None
-        and source_action.name.startswith("FW_SrcWalk_")
+        and source_action.name.startswith(("FW_SrcWalk_", "FW_Gait_"))
     ):
-        from . import procedural_gait
+        gait_prefix = "FW_Gait_"
+        arm_suffix = f"_{arm_obj.name}"
+        if source_action.name.startswith(gait_prefix) and source_action.name.endswith(arm_suffix):
+            preset_name = source_action.name[len(gait_prefix) : -len(arm_suffix)]
+            gait_library.ensure_variant_action(
+                scene,
+                arm_obj,
+                setup,
+                preset_name,
+                force_write_fcurves=True,
+            )
+        else:
+            from . import procedural_gait
 
-        procedural_gait.generate_procedural_walk_action(
-            scene,
-            arm_obj,
-            setup,
-            action_name=source_action.name,
-            assign_as_source=False,
-            write_action_fcurves=True,
-        )
+            procedural_gait.generate_procedural_walk_action(
+                scene,
+                arm_obj,
+                setup,
+                action_name=source_action.name,
+                assign_as_source=False,
+                write_action_fcurves=True,
+            )
         src_slot = compat.find_object_slot(source_action, arm_obj)
-        if not force_reanalyze and cache_name in _CYCLE_CACHE:
+        if not force_reanalyze and not setup.use_manual_cycle_range and cache_name in _CYCLE_CACHE:
             return _CYCLE_CACHE[cache_name]
 
     # Identify pelvis and potential independent sibling controls
@@ -1621,7 +1645,9 @@ def _solve_walk_on_path_rust(
     exact_depsgraph_bake: bool,
     t0: float,
 ) -> dict:
-    spline_args = rust_backend.serialize_curve_spline(path_obj, samples_per_segment=64)
+    spline_args = rust_backend.serialize_curve_spline(
+        path_obj, samples_per_segment=_get_samples_per_segment()
+    )
     if spline_args is None:
         raise ValueError(f"Curve '{path_obj.name}' has no usable spline points.")
 
@@ -1983,6 +2009,8 @@ def _solve_walk_on_path_rust(
             float(getattr(setup, "step_impact_weight", 0.0)),
             float(getattr(setup, "min_foot_separation", 0.13)),
             head_h,
+            float(getattr(setup, "ground_offset", 0.0)),
+            float(getattr(setup, "organic_variation", 0.0)),
             0.0,
         ],
         dtype=np.float64,
@@ -1992,6 +2020,7 @@ def _solve_walk_on_path_rust(
         analysis.space_info[b].mode == "COMPLEX_DEPSGRAPH" for b in all_tracked
     )
     need_dg_flag = 1 if need_dg_bake else 0
+    var_seed = int(getattr(setup, "variation_seed", 1)) & 0xFFFF
     i32_params = np.array(
         [
             1 if setup.stop_at_end else 0,
@@ -2009,7 +2038,7 @@ def _solve_walk_on_path_rust(
             ground_mode_i,
             1 if stair_mode else 0,
             1 if bool(getattr(setup, "turn_in_place", False)) else 0,
-            (prevent_coll & 1) | ((need_dg_flag & 1) << 1),
+            (prevent_coll & 1) | ((need_dg_flag & 1) << 1) | (var_seed << 2),
         ],
         dtype=np.int32,
     )
@@ -2142,7 +2171,7 @@ def _solve_walk_on_path_rust(
 
     _apply_solved_action_binding(arm_obj, setup, solved_action, solved_slot, f_start, f_end)
     solved_action.update_tag()
-    arm_obj.update_tag(refresh={"DATA"})
+    arm_obj.update_tag(refresh={"OBJECT", "DATA", "TIME"})
 
     footsteps_overlay = []
     for st in res["footsteps"]:
@@ -2264,7 +2293,9 @@ def _solve_walk_on_path_python(
     exact_depsgraph_bake: bool,
     t0: float,
 ) -> dict:
-    sampler = curve_sampler.CurveArcLengthSampler(path_obj, samples_per_segment=64)
+    sampler = curve_sampler.CurveArcLengthSampler(
+        path_obj, samples_per_segment=_get_samples_per_segment()
+    )
     path_len = sampler.total_length
 
     if setup.use_scene_frame_range:
@@ -2297,7 +2328,8 @@ def _solve_walk_on_path_python(
     lookahead = float(setup.turn_smoothing) * max(analysis.wheelbase, 0.4)
     ground_mode = setup.ground_mode
     ground_obj = setup.ground_object
-    base_ground_z = sampler.points[0].z if sampler.points else 0.0
+    ground_offset = float(getattr(setup, "ground_offset", 0.0))
+    base_ground_z = (sampler.points[0].z if sampler.points else 0.0) + ground_offset
     lateral = float(getattr(setup, "lateral_offset", 0.0))
     stair_mode = bool(getattr(setup, "stair_mode", False)) and ground_mode in (
         "CURVE_Z",
@@ -2316,6 +2348,8 @@ def _solve_walk_on_path_python(
         gz_g, gn_g = curve_sampler.project_to_ground(
             p, ground_mode, sampler, ground_obj, base_ground_z, depsgraph=depsgraph
         )
+        if ground_mode != "FLAT":
+            gz_g += ground_offset
         return gz_g, gn_g, p, t_xy
 
     # Sample character ground frames F_char[i]
@@ -2347,6 +2381,8 @@ def _solve_walk_on_path_python(
             base_ground_z,
             depsgraph=depsgraph,
         )
+        if ground_mode != "FLAT":
+            gz += ground_offset
         if smooth_win > 1e-4:
             zs = [gz]
             for k in (-2, -1, 1, 2):
@@ -2552,6 +2588,8 @@ def _solve_walk_on_path_python(
                     elif gz_max > gz_min + 0.015:
                         gz = gz_max
 
+                if ground_mode != "FLAT":
+                    gz += ground_offset
                 p_lock = Vector((p_anc_unp.x, p_anc_unp.y, gz + z_clear))
                 q_anc = unpinned_rot[i_anc]
                 if ground_mode == "TERRAIN_MESH":
@@ -2861,7 +2899,7 @@ def _solve_walk_on_path_python(
 
     _apply_solved_action_binding(arm_obj, setup, solved_action, solved_slot, f_start, f_end)
     solved_action.update_tag()
-    arm_obj.update_tag(refresh={"DATA"})
+    arm_obj.update_tag(refresh={"OBJECT", "DATA", "TIME"})
 
     # Update overlay, distance & marker caches, and status metrics
     _OVERLAY_CACHE[arm_obj.name] = footsteps_overlay

@@ -258,6 +258,8 @@ def generate_procedural_walk_action(
     step_h = float(setup.step_height)
     bob_amp = float(setup.hip_bob)
     sway_amp = float(setup.hip_sway)
+    crouch_off = float(getattr(setup, "crouch_offset", 0.0))
+    spine_twist_mult = float(getattr(setup, "spine_twist_amount", 1.0))
 
     used_rust = False
     sampled_world_for_cache: Optional[dict[str, list[Matrix]]] = None
@@ -336,18 +338,65 @@ def generate_procedural_walk_action(
                 foot_phases=phases,
                 rest_world=rest_w_arr,
                 parent_offsets=parent_off_arr,
+                crouch_offset=crouch_off,
+                spine_twist_amount=spine_twist_mult,
             )
             if synth is not None:
                 basis_arr, world_arr = synth
                 used_rust = True
-                basis_records = {
-                    pb.name: [Matrix(basis_arr[bi, k].tolist()) for k in range(cycle_frames + 1)]
-                    for bi, pb in enumerate(tracked_pbs)
-                }
-                sampled_world_for_cache = {
-                    pb.name: [Matrix(world_arr[bi, k].tolist()) for k in range(cycle_frames + 1)]
-                    for bi, pb in enumerate(tracked_pbs)
-                }
+                frames_f32 = np.arange(1, cycle_frames + 2, dtype=np.float32)
+                solved_tracked = {pb.name for pb in tracked_pbs}
+                do_write_bag = bool(
+                    write_action_fcurves
+                    or len(bag.fcurves) == 0
+                    or getattr(setup, "path_object", None) is None
+                )
+                quat_items, scalar_items = compat.batch_write_synthesized_bone_arrays(
+                    bag,
+                    tracked_pbs,
+                    basis_arr,
+                    frames_f32,
+                    (),
+                    interpolation="LINEAR",
+                    skip_zero_location=False,
+                    solved_set=solved_tracked,
+                    write_to_bag=do_write_bag,
+                )
+                precomputed_unsolved = footwork_solver.build_unsolved_bundle_from_channels(
+                    quat_items, scalar_items, cycle_frames + 1
+                )
+                # Reorder world_arr into [root, feet..., siblings...] order if pelvis is present
+                sib_order = [pb.name for pb in tracked_pbs if pb.name not in set(primary_names)]
+                ordered_names = primary_names + sib_order
+                name_to_idx = {pb.name: bi for bi, pb in enumerate(tracked_pbs)}
+                order_idx = [name_to_idx[nm] for nm in ordered_names]
+                ordered_world_np = np.ascontiguousarray(world_arr[order_idx], dtype=np.float64)
+                sampled_world_for_cache = {nm: [] for nm in ordered_names}
+
+                action["_fw_src_ver"] = int(action.get("_fw_src_ver", 0)) + 1
+                action["_fw_fcurves_dirty"] = 0 if do_write_bag else 1
+                if assign_as_source:
+                    live_handlers.push_suppress()
+                    try:
+                        setup.source_action = action
+                    finally:
+                        live_handlers.pop_suppress()
+                footwork_solver.prime_cycle_cache_from_synthesis(
+                    scene=scene,
+                    arm_obj=arm_obj,
+                    setup=setup,
+                    source_action=action,
+                    sampled_world=sampled_world_for_cache,
+                    src_start=1,
+                    src_end=1 + cycle_frames,
+                    fwd_arm=fwd_arm,
+                    fwd_ref_world=fwd_world,
+                    cache_name=prime_cache_name,
+                    space_info_override=space_info,
+                    precomputed_unsolved=precomputed_unsolved,
+                    sampled_world_np=ordered_world_np,
+                )
+                return action
 
     if not used_rust:
         saved_bases = {pb.name: pb.matrix_basis.copy() for pb in arm_obj.pose.bones}
@@ -366,7 +415,7 @@ def generate_procedural_walk_action(
 
                 root_delta = Vector((0.0, 0.0, 0.0))
                 if pelvis_pb is None or pelvis_pb == root_pb:
-                    bob_z = -bob_amp * math.cos(4.0 * math.pi * t_norm)
+                    bob_z = crouch_off - bob_amp * math.cos(4.0 * math.pi * t_norm)
                     sway_x = sway_amp * math.sin(2.0 * math.pi * t_norm)
                     root_delta = up_world * bob_z + right_world * sway_x
 
@@ -381,9 +430,9 @@ def generate_procedural_walk_action(
                 basis_records[root_pb.name].append(root_basis.copy())
 
                 if has_pelvis:
-                    bob_z = -bob_amp * math.cos(4.0 * math.pi * t_norm)
+                    bob_z = crouch_off - bob_amp * math.cos(4.0 * math.pi * t_norm)
                     sway_x = sway_amp * math.sin(2.0 * math.pi * t_norm)
-                    yaw_rad = 0.05 * math.sin(2.0 * math.pi * t_norm)
+                    yaw_rad = 0.05 * spine_twist_mult * math.sin(2.0 * math.pi * t_norm)
                     p_rest = rest_world[pelvis_pb.name]
                     p_pos = p_rest.translation + up_world * bob_z + right_world * sway_x
                     p_rot = Matrix.Rotation(yaw_rad, 3, up_world) @ p_rest.to_3x3()
@@ -451,6 +500,7 @@ def generate_procedural_walk_action(
         )
 
     action["_fw_src_ver"] = int(action.get("_fw_src_ver", 0)) + 1
+    action["_fw_fcurves_dirty"] = 0
 
     if assign_as_source:
         live_handlers.push_suppress()
