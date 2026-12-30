@@ -230,7 +230,6 @@ def _solve_under_lock(
     _IS_SOLVING = True
     push_suppress()
     try:
-        record_setup_signatures(setup, scene=scene)
         if regen_gait:
             _maybe_regen_procedural_source(scene, setup)
         if setup.source_action is not None and setup.path_object is not None:

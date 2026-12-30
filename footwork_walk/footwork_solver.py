@@ -91,9 +91,11 @@ def clear_runtime_caches() -> None:
     compat.invalidate_bag_write_cache()
     rig_analyzer.clear_caches()
     try:
-        from . import rigify_human
+        from . import rigify_custom, rigify_human, rigify_retarget
 
         rigify_human.clear_caches()
+        rigify_custom.clear_caches()
+        rigify_retarget.clear_caches()
     except Exception:
         pass
     rust_backend.clear_caches()
@@ -603,6 +605,32 @@ def analyze_source_cycle(
         src_slot = compat.find_object_slot(source_action, arm_obj)
         if not force_reanalyze and not setup.use_manual_cycle_range and cache_name in _CYCLE_CACHE:
             return _CYCLE_CACHE[cache_name]
+
+    try:
+        from . import rigify_custom, rigify_retarget
+
+        prof = rigify_custom.inspect_rigify_profile(arm_obj)
+        if prof is not None and rigify_retarget.needs_rigify_mocap_conversion(
+            arm_obj, prof, source_action, src_slot
+        ):
+            converted = rigify_retarget.convert_retargeted_action_for_rig(
+                scene, arm_obj, setup, source_action
+            )
+            if source_action == setup.source_action:
+                from . import live_handlers
+
+                live_handlers.push_suppress()
+                try:
+                    setup.source_action = converted
+                finally:
+                    live_handlers.pop_suppress()
+            source_action = converted
+            src_slot = compat.find_object_slot(source_action, arm_obj)
+            cache_key = _build_analysis_cache_key(
+                arm_obj, setup, source_action, src_slot, root_pb.name, foot_names, forced_sibling_names
+            )
+    except Exception as exc:
+        print(f"[FootWork] Auto-convert Rigify mocap skipped: {exc}")
 
     # Identify pelvis and potential independent sibling controls
     pelvis_name = setup.pelvis_bone if setup.pelvis_bone in arm_obj.pose.bones else ""
@@ -2955,8 +2983,23 @@ def _find_look_at_bones(arm_obj: bpy.types.Object, solved_set: set[str]) -> list
     helper_prefixes = ("MCH-", "DEF-", "ORG-", "TGT-", "VIS-")
     found: list[tuple[str, bpy.types.PoseBone]] = []
     used_names: set[str] = set()
+    prof_roles: dict[str, str] = {}
+    try:
+        from . import rigify_custom
+
+        prof = rigify_custom.inspect_rigify_profile(arm_obj)
+        if prof is not None:
+            if prof.chest:
+                prof_roles["chest"] = prof.chest
+            if prof.neck:
+                prof_roles["neck"] = prof.neck
+            if prof.head:
+                prof_roles["head"] = prof.head
+    except Exception:
+        pass
     for role in ("chest", "neck", "head"):
-        pb = arm_obj.pose.bones.get(role)
+        pname = prof_roles.get(role, role)
+        pb = arm_obj.pose.bones.get(pname) or arm_obj.pose.bones.get(role)
         if pb is not None and pb.name not in solved_set and not pb.name.startswith(helper_prefixes):
             found.append((role, pb))
             used_names.add(pb.name)

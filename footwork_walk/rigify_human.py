@@ -10,7 +10,7 @@ import bpy
 import numpy as np
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import compat, library_rigs, rig_analyzer, rust_backend
+from . import compat, library_rigs, rig_analyzer, rigify_custom, rust_backend
 
 
 _HUMAN_PRESETS = {
@@ -167,6 +167,20 @@ def configure_rigify_limb_switches(
     action: Optional[bpy.types.Action] = None,
 ):
     """Set and key ``CONSTANT`` Rigify IK/FK, parent, and IK_Stretch custom properties."""
+    prof = rigify_custom.inspect_rigify_profile(arm_obj)
+    if prof is not None:
+        return rigify_custom.configure_profile_limb_switches(
+            arm_obj,
+            prof,
+            channelbag,
+            frames,
+            arm_mode=arm_mode,
+            disable_ik_stretch=disable_ik_stretch,
+            write_fcurves=write_fcurves,
+            return_specs=return_specs,
+            action=action,
+        )
+
     written_keys: set[tuple[str, int]] = set()
     prop_specs: list[tuple[str, int, str, float]] = []
     if not frames:
@@ -183,10 +197,7 @@ def configure_rigify_limb_switches(
     def _safe_set_prop(pb, key: str, val) -> None:
         if not need_rig_set:
             return
-        try:
-            pb[key] = val
-        except Exception:
-            pass
+        rigify_custom.set_rigify_custom_prop_safe(pb, key, val)
 
     for side in ("L", "R"):
         tp = pbs.get(f"thigh_parent.{side}")
@@ -289,27 +300,60 @@ def generate_rigify_human_walk_action(
     assign_as_source: bool = True,
     prime_cache_name: Optional[str] = None,
     write_action_fcurves: bool = True,
+    profile: Optional[rigify_custom.RigifyRigProfile] = None,
 ) -> bpy.types.Action:
     """Generate a full-body anatomical walk cycle tailored to a Rigify Human Rig."""
     from . import footwork_solver, live_handlers
 
     pbs = arm_obj.pose.bones
-    root_pb = pbs.get(setup.root_bone or "root") or pbs["root"]
-    torso_pb = pbs.get("torso")
-    hips_pb = pbs.get("hips")
-    chest_pb = pbs.get("chest")
-    neck_pb = pbs.get("neck")
-    head_pb = pbs.get("head")
+    prof = profile if profile is not None else rigify_custom.inspect_rigify_profile(arm_obj)
 
-    foot_l = pbs.get("foot_ik.L")
-    foot_r = pbs.get("foot_ik.R")
+    def _pb_opt(name: Optional[str]) -> Optional[bpy.types.PoseBone]:
+        return pbs.get(name) if name else None
+
+    root_pb = (
+        _pb_opt(setup.root_bone)
+        or _pb_opt(prof.root if prof else "root")
+        or pbs.get("root")
+    )
+    if root_pb is None:
+        raise ValueError("Rigify root control not found.")
+
+    torso_pb = _pb_opt(prof.torso) if prof is not None else pbs.get("torso")
+    hips_pb = _pb_opt(prof.hips) if prof is not None else pbs.get("hips")
+    chest_pb = _pb_opt(prof.chest) if prof is not None else pbs.get("chest")
+    neck_pb = _pb_opt(prof.neck) if prof is not None else pbs.get("neck")
+    head_pb = _pb_opt(prof.head) if prof is not None else pbs.get("head")
+
+    leg_l = None
+    leg_r = None
+    if prof is not None and len(prof.leg_limbs) >= 2:
+        leg_l = next((lg for lg in prof.leg_limbs if lg.side == "L"), None)
+        leg_r = next((lg for lg in prof.leg_limbs if lg.side == "R"), None)
+        if leg_l is None or leg_r is None:
+            sorted_legs = sorted(
+                prof.leg_limbs[:2],
+                key=lambda lg: pbs[lg.end_ik].bone.head_local.x,
+                reverse=True,
+            )
+            leg_l, leg_r = sorted_legs[0], sorted_legs[1]
+
+    foot_l = _pb_opt(leg_l.end_ik) if leg_l is not None else pbs.get("foot_ik.L")
+    foot_r = _pb_opt(leg_r.end_ik) if leg_r is not None else pbs.get("foot_ik.R")
     if foot_l is None or foot_r is None:
-        raise ValueError("Rigify foot_ik.L / foot_ik.R controls not found.")
+        raise ValueError("Rigify foot IK controls not found.")
 
-    heel_l = pbs.get("foot_heel_ik.L")
-    heel_r = pbs.get("foot_heel_ik.R")
-    toe_l = pbs.get("toe_ik.L")
-    toe_r = pbs.get("toe_ik.R")
+    heel_l = _pb_opt(leg_l.heel_ctrl) if leg_l is not None else pbs.get("foot_heel_ik.L")
+    heel_r = _pb_opt(leg_r.heel_ctrl) if leg_r is not None else pbs.get("foot_heel_ik.R")
+    toe_l = _pb_opt(leg_l.toe_ik) if leg_l is not None else pbs.get("toe_ik.L")
+    toe_r = _pb_opt(leg_r.toe_ik) if leg_r is not None else pbs.get("toe_ik.R")
+
+    arm_l = None
+    arm_r = None
+    arm_limbs = prof.arm_limbs if prof is not None else ()
+    if arm_limbs:
+        arm_l = next((ar for ar in arm_limbs if ar.side == "L"), None)
+        arm_r = next((ar for ar in arm_limbs if ar.side == "R"), None)
 
     arm_mode = getattr(setup, "rigify_arm_mode", "FK_SWING")
     disable_stretch = bool(getattr(setup, "rigify_disable_ik_stretch", True))
@@ -332,8 +376,27 @@ def generate_rigify_human_walk_action(
     right_world = fwd_world.cross(up_world).normalized()
     left_world = -right_world
 
+    # Ensure L/R assignment matches character left_world if sides were ambiguous
+    if (arm_world @ foot_l.bone.head_local).dot(left_world) < (arm_world @ foot_r.bone.head_local).dot(left_world):
+        foot_l, foot_r = foot_r, foot_l
+        heel_l, heel_r = heel_r, heel_l
+        toe_l, toe_r = toe_r, toe_l
+        leg_l, leg_r = leg_r, leg_l
+
+    use_canon_rust = bool(
+        rust_backend.is_available() and (prof is None or prof.is_canonical_22_layout)
+    )
+    bones = arm_obj.data.bones
     mw_sig = tuple(round(arm_world[r][c], 5) for r in range(4) for c in range(4))
-    rest_key = (arm_obj.name, len(arm_obj.data.bones), arm_mode, mw_sig)
+    rest_key = (
+        arm_obj.name,
+        len(bones),
+        bones[0].name if len(bones) else "",
+        bones[-1].name if len(bones) else "",
+        arm_mode,
+        mw_sig,
+        bool(prof.is_canonical_22_layout) if prof is not None else True,
+    )
     rest_cached = _RIGIFY_REST_CACHE.get(rest_key)
     if rest_cached is not None:
         leg_len = rest_cached["leg_len"]
@@ -344,8 +407,25 @@ def generate_rigify_human_walk_action(
         has_bone_22 = rest_cached["has_bone_22"]
         rot_modes_22 = rest_cached["rot_modes_22"]
     else:
-        thigh_l = pbs.get("ORG-thigh.L") or pbs.get("thigh_fk.L") or pbs.get("thigh_ik.L")
-        shin_l = pbs.get("ORG-shin.L") or pbs.get("shin_fk.L") or pbs.get("MCH-shin_ik.L")
+        thigh_l = None
+        shin_l = None
+        if leg_l is not None:
+            for fk_pair in (leg_l.fk_bones, leg_l.ik_bones):
+                if len(fk_pair) >= 2:
+                    u_cand, l_cand = fk_pair[0], fk_pair[1]
+                    # Prefer ORG-* deform-exact rest bone lengths when derivable
+                    u_org = "ORG-" + u_cand.replace("_fk", "").replace("_ik", "")
+                    l_org = "ORG-" + l_cand.replace("_fk", "").replace("_ik", "")
+                    if u_org in pbs and l_org in pbs:
+                        thigh_l, shin_l = pbs[u_org], pbs[l_org]
+                        break
+                    if u_cand in pbs and l_cand in pbs:
+                        thigh_l, shin_l = pbs[u_cand], pbs[l_cand]
+                        break
+        if thigh_l is None or shin_l is None:
+            thigh_l = pbs.get("ORG-thigh.L") or pbs.get("thigh_fk.L") or pbs.get("thigh_ik.L")
+            shin_l = pbs.get("ORG-shin.L") or pbs.get("shin_fk.L") or pbs.get("MCH-shin_ik.L")
+
         if thigh_l is not None and shin_l is not None:
             leg_len = (
                 (arm_world @ thigh_l.bone.tail_local - arm_world @ thigh_l.bone.head_local).length
@@ -353,10 +433,34 @@ def generate_rigify_human_walk_action(
             )
             hip_z = (arm_world @ thigh_l.bone.head_local).z
             ankle_z = (arm_world @ foot_l.bone.head_local).z
-            rest_leg_span = max(0.2, hip_z - ankle_z)
+            rest_leg_span = max(0.05, hip_z - ankle_z)
         else:
-            leg_len = 0.99
-            rest_leg_span = 0.985
+            ref_top = torso_pb or hips_pb
+            if ref_top is not None:
+                est = max(0.15, (arm_world @ ref_top.bone.head_local).z - (arm_world @ foot_l.bone.head_local).z)
+                leg_len = est
+                rest_leg_span = est * 0.99
+            else:
+                leg_len = 0.99
+                rest_leg_span = 0.985
+
+        def _arm_fk(ar, idx: int) -> Optional[bpy.types.PoseBone]:
+            if arm_mode != "FK_SWING":
+                return None
+            if ar is not None and len(ar.fk_bones) > idx:
+                return pbs.get(ar.fk_bones[idx])
+            return None
+
+        sh_l = _pb_opt(arm_l.shoulder_ctrl) if (arm_mode == "FK_SWING" and arm_l is not None) else (pbs.get("shoulder.L") if (arm_mode == "FK_SWING" and prof is None) else None)
+        sh_r = _pb_opt(arm_r.shoulder_ctrl) if (arm_mode == "FK_SWING" and arm_r is not None) else (pbs.get("shoulder.R") if (arm_mode == "FK_SWING" and prof is None) else None)
+        ua_l = _arm_fk(arm_l, 0) if prof is not None else (pbs.get("upper_arm_fk.L") if arm_mode == "FK_SWING" else None)
+        ua_r = _arm_fk(arm_r, 0) if prof is not None else (pbs.get("upper_arm_fk.R") if arm_mode == "FK_SWING" else None)
+        fa_l = _arm_fk(arm_l, 1) if prof is not None else (pbs.get("forearm_fk.L") if arm_mode == "FK_SWING" else None)
+        fa_r = _arm_fk(arm_r, 1) if prof is not None else (pbs.get("forearm_fk.R") if arm_mode == "FK_SWING" else None)
+        ha_l = _arm_fk(arm_l, 2) if prof is not None else (pbs.get("hand_fk.L") if arm_mode == "FK_SWING" else None)
+        ha_r = _arm_fk(arm_r, 2) if prof is not None else (pbs.get("hand_fk.R") if arm_mode == "FK_SWING" else None)
+        hik_l = _pb_opt(arm_l.end_ik) if (arm_mode == "IK_SWING" and arm_l is not None) else (pbs.get("hand_ik.L") if (arm_mode == "IK_SWING" and prof is None) else None)
+        hik_r = _pb_opt(arm_r.end_ik) if (arm_mode == "IK_SWING" and arm_r is not None) else (pbs.get("hand_ik.R") if (arm_mode == "IK_SWING" and prof is None) else None)
 
         slot_pbs = [
             root_pb,
@@ -371,16 +475,16 @@ def generate_rigify_human_walk_action(
             heel_r,
             toe_l,
             toe_r,
-            pbs.get("shoulder.L") if arm_mode == "FK_SWING" else None,
-            pbs.get("shoulder.R") if arm_mode == "FK_SWING" else None,
-            pbs.get("upper_arm_fk.L") if arm_mode == "FK_SWING" else None,
-            pbs.get("upper_arm_fk.R") if arm_mode == "FK_SWING" else None,
-            pbs.get("forearm_fk.L") if arm_mode == "FK_SWING" else None,
-            pbs.get("forearm_fk.R") if arm_mode == "FK_SWING" else None,
-            pbs.get("hand_fk.L") if arm_mode == "FK_SWING" else None,
-            pbs.get("hand_fk.R") if arm_mode == "FK_SWING" else None,
-            pbs.get("hand_ik.L") if arm_mode == "IK_SWING" else None,
-            pbs.get("hand_ik.R") if arm_mode == "IK_SWING" else None,
+            sh_l,
+            sh_r,
+            ua_l,
+            ua_r,
+            fa_l,
+            fa_r,
+            ha_l,
+            ha_r,
+            hik_l,
+            hik_r,
         ]
         slot_names = [spb.name if spb is not None else None for spb in slot_pbs]
         rest_w_22 = np.zeros((22, 4, 4), dtype=np.float64)
@@ -470,25 +574,40 @@ def generate_rigify_human_walk_action(
     cycle_frames = max(8, int(setup.cycle_frames))
     frames = [float(1 + k) for k in range(cycle_frames + 1)]
 
-    if rust_backend.is_available():
-        prop_keys, prop_specs = configure_rigify_limb_switches(
-            arm_obj,
-            bag,
-            frames,
-            arm_mode=arm_mode,
-            disable_ik_stretch=disable_stretch,
-            write_fcurves=False,
-            return_specs=True,
-            action=action,
-        )
+    if use_canon_rust:
+        if prof is not None:
+            prop_keys, prop_specs = rigify_custom.configure_profile_limb_switches(
+                arm_obj,
+                prof,
+                bag,
+                frames,
+                arm_mode=arm_mode,
+                disable_ik_stretch=disable_stretch,
+                write_fcurves=False,
+                return_specs=True,
+                action=action,
+            )
+        else:
+            prop_keys, prop_specs = configure_rigify_limb_switches(
+                arm_obj,
+                bag,
+                frames,
+                arm_mode=arm_mode,
+                disable_ik_stretch=disable_stretch,
+                write_fcurves=False,
+                return_specs=True,
+                action=action,
+            )
         neck_follow = float(torso_pb.get("neck_follow", 0.5)) if torso_pb is not None else 0.5
         head_follow = float(torso_pb.get("head_follow", 0.0)) if torso_pb is not None else 0.0
-        uap_l = pbs.get("upper_arm_parent.L")
-        uap_r = pbs.get("upper_arm_parent.R")
+        uap_l = _pb_opt(arm_l.prop_bone) if arm_l is not None else pbs.get("upper_arm_parent.L")
+        uap_r = _pb_opt(arm_r.prop_bone) if arm_r is not None else pbs.get("upper_arm_parent.R")
         fk_l = float(uap_l.get("FK_limb_follow", 0.0)) if uap_l is not None else 0.0
         fk_r = float(uap_r.get("FK_limb_follow", 0.0)) if uap_r is not None else 0.0
-        hik_t_l = (int(uap_l.get("IK_parent", 2)) == 2) if uap_l is not None else True
-        hik_t_r = (int(uap_r.get("IK_parent", 2)) == 2) if uap_r is not None else True
+        t_idx_l = arm_l.torso_ik_parent_index if arm_l is not None else 2
+        t_idx_r = arm_r.torso_ik_parent_index if arm_r is not None else 2
+        hik_t_l = (int(uap_l.get("IK_parent", t_idx_l)) == t_idx_l) if uap_l is not None else True
+        hik_t_r = (int(uap_r.get("IK_parent", t_idx_r)) == t_idx_r) if uap_r is not None else True
 
         synth = rust_backend.synthesize_rigify_cycle_rust(
             arm_world=np.array(arm_world, dtype=np.float64),
@@ -588,29 +707,95 @@ def generate_rigify_human_walk_action(
         if pb is not None and pb not in keyed_pbs:
             keyed_pbs.append(pb)
 
-    arm_fk_pbs: list[tuple[str, bpy.types.PoseBone, bpy.types.PoseBone, Optional[bpy.types.PoseBone], Optional[bpy.types.PoseBone]]] = []
-    arm_ik_pbs: list[tuple[str, bpy.types.PoseBone]] = []
-    if arm_mode == "FK_SWING":
-        for side in ("L", "R"):
-            ua = pbs.get(f"upper_arm_fk.{side}")
-            fa = pbs.get(f"forearm_fk.{side}")
-            ha = pbs.get(f"hand_fk.{side}")
-            sh = pbs.get(f"shoulder.{side}")
-            if ua is not None and fa is not None:
-                arm_fk_pbs.append((side, ua, fa, ha, sh))
-                for pb in (sh, ua, fa, ha):
-                    if pb is not None and pb not in keyed_pbs:
-                        keyed_pbs.append(pb)
-    elif arm_mode == "IK_SWING":
-        for side in ("L", "R"):
-            hik = pbs.get(f"hand_ik.{side}")
-            if hik is not None:
-                arm_ik_pbs.append((side, hik))
-                if hik not in keyed_pbs:
-                    keyed_pbs.append(hik)
+    spine_fk_pbs: list[bpy.types.PoseBone] = []
+    if prof is not None and prof.spine_fks:
+        for sname in prof.spine_fks:
+            spb = pbs.get(sname)
+            if spb is not None:
+                spine_fk_pbs.append(spb)
+                if spb not in keyed_pbs:
+                    keyed_pbs.append(spb)
 
+    def _is_descendant(pb: Optional[bpy.types.PoseBone], anc: Optional[bpy.types.PoseBone]) -> bool:
+        if pb is None or anc is None:
+            return False
+        cur = pb.parent
+        while cur is not None:
+            if cur == anc:
+                return True
+            cur = cur.parent
+        return False
+
+    chained_spine = bool(
+        spine_fk_pbs
+        and (
+            hips_pb in spine_fk_pbs
+            or chest_pb in spine_fk_pbs
+            or (hips_pb is None and chest_pb is None)
+            or _is_descendant(chest_pb, hips_pb)
+        )
+    )
+
+    arm_fk_pbs: list[tuple[str, int, bpy.types.PoseBone, bpy.types.PoseBone, Optional[bpy.types.PoseBone], Optional[bpy.types.PoseBone]]] = []
+    arm_ik_pbs: list[tuple[str, int, bpy.types.PoseBone]] = []
+    if arm_mode == "FK_SWING":
+        if prof is not None and arm_limbs:
+            side_counts: dict[str, int] = {"L": 0, "R": 0, "": 0}
+            for ar in arm_limbs:
+                if len(ar.fk_bones) < 2:
+                    continue
+                ua = pbs.get(ar.fk_bones[0])
+                fa = pbs.get(ar.fk_bones[1])
+                ha = pbs.get(ar.fk_bones[2]) if len(ar.fk_bones) > 2 else None
+                sh = _pb_opt(ar.shoulder_ctrl)
+                if ua is not None and fa is not None:
+                    skey = ar.side if ar.side in ("L", "R") else ""
+                    pidx = side_counts[skey]
+                    side_counts[skey] += 1
+                    eff_side = ar.side or ("L" if (arm_world @ ua.bone.head_local).dot(left_world) >= 0.0 else "R")
+                    arm_fk_pbs.append((eff_side, pidx, ua, fa, ha, sh))
+                    for pb in (sh, ua, fa, ha):
+                        if pb is not None and pb not in keyed_pbs:
+                            keyed_pbs.append(pb)
+        else:
+            for side in ("L", "R"):
+                ua = pbs.get(f"upper_arm_fk.{side}")
+                fa = pbs.get(f"forearm_fk.{side}")
+                ha = pbs.get(f"hand_fk.{side}")
+                sh = pbs.get(f"shoulder.{side}")
+                if ua is not None and fa is not None:
+                    arm_fk_pbs.append((side, 0, ua, fa, ha, sh))
+                    for pb in (sh, ua, fa, ha):
+                        if pb is not None and pb not in keyed_pbs:
+                            keyed_pbs.append(pb)
+    elif arm_mode == "IK_SWING":
+        if prof is not None and arm_limbs:
+            side_counts = {"L": 0, "R": 0, "": 0}
+            for ar in arm_limbs:
+                hik = pbs.get(ar.end_ik)
+                if hik is not None:
+                    skey = ar.side if ar.side in ("L", "R") else ""
+                    pidx = side_counts[skey]
+                    side_counts[skey] += 1
+                    eff_side = ar.side or ("L" if (arm_world @ hik.bone.head_local).dot(left_world) >= 0.0 else "R")
+                    arm_ik_pbs.append((eff_side, pidx, hik))
+                    if hik not in keyed_pbs:
+                        keyed_pbs.append(hik)
+        else:
+            for side in ("L", "R"):
+                hik = pbs.get(f"hand_ik.{side}")
+                if hik is not None:
+                    arm_ik_pbs.append((side, 0, hik))
+                    if hik not in keyed_pbs:
+                        keyed_pbs.append(hik)
+
+    use_canon_local_roll = (prof is None) or bool(prof.is_canonical_22_layout)
     used_rust = False
-    sampled_world_for_cache: Optional[dict[str, list[Matrix]]] = None
+    sampled_world_for_cache: dict[str, list[Matrix]] = {
+        root_pb.name: [],
+        foot_l.name: [],
+        foot_r.name: [],
+    }
     basis_records: dict[str, list[Matrix]] = {pb.name: [] for pb in keyed_pbs}
 
     if not used_rust:
@@ -630,6 +815,9 @@ def generate_rigify_human_walk_action(
             pb.matrix_basis = b
             basis_records[pb.name].append(b.copy())
             return b
+
+        hips_follows_torso = _is_descendant(hips_pb, torso_pb)
+        chest_follows_torso = _is_descendant(chest_pb, torso_pb)
 
         try:
             for k in range(cycle_frames + 1):
@@ -659,30 +847,62 @@ def generate_rigify_human_walk_action(
 
                 hips_yaw = -hip_twist_rad * math.cos(w2pi)
                 hips_roll = hip_tilt_rad * math.sin(2.0 * math.pi * (t - 0.05))
-                if hips_pb is not None:
-                    h_rest = rest_world[hips_pb.name]
-                    h_pos = h_rest.translation + t_delta
-                    q_hips = (
-                        Quaternion(up_world, hips_yaw)
-                        @ Quaternion(fwd_world, hips_roll)
-                    ).to_matrix()
-                    m_hips = Matrix.Translation(h_pos) @ (q_hips @ h_rest.to_3x3()).to_4x4()
-                    _set_world_basis(hips_pb, m_hips)
-
                 chest_yaw = chest_twist_rad * math.cos(w2pi)
                 chest_roll = -0.6 * hips_roll
-                if chest_pb is not None:
-                    c_rest = rest_world[chest_pb.name]
-                    c_pos = c_rest.translation + t_delta
-                    q_chest = (
-                        Quaternion(up_world, chest_yaw)
-                        @ Quaternion(fwd_world, chest_roll)
-                        @ Quaternion(right_world, lean_rad * 0.4)
-                    ).to_matrix()
-                    m_chest = Matrix.Translation(c_pos) @ (q_chest @ c_rest.to_3x3()).to_4x4()
-                    _set_world_basis(chest_pb, m_chest)
 
-                bpy.context.view_layer.update()
+                if chained_spine:
+                    n_sp = len(spine_fk_pbs)
+                    for s_i, spb in enumerate(spine_fk_pbs):
+                        sp_cur = arm_world @ spb.matrix
+                        if n_sp == 1:
+                            yaw_i = chest_yaw
+                            roll_i = chest_roll
+                            pitch_i = lean_rad * 0.4
+                        elif s_i == 0:
+                            yaw_i = hips_yaw
+                            roll_i = hips_roll
+                            pitch_i = 0.0
+                        else:
+                            frac = 1.0 / float(max(1, n_sp - 1))
+                            yaw_i = (chest_yaw - hips_yaw) * frac
+                            roll_i = (chest_roll - hips_roll) * frac
+                            pitch_i = lean_rad * 0.4 * frac
+                        q_sp = (
+                            Quaternion(up_world, yaw_i)
+                            @ Quaternion(fwd_world, roll_i)
+                            @ Quaternion(right_world, pitch_i)
+                        ).to_matrix()
+                        sp_pos = sp_cur.translation if _is_descendant(spb, torso_pb) else (rest_world[spb.name].translation + t_delta)
+                        _set_world_basis(spb, Matrix.Translation(sp_pos) @ (q_sp @ sp_cur.to_3x3()).to_4x4())
+                        bpy.context.view_layer.update()
+                    # Ensure hips/chest if separate from spine_fks still get recorded cleanly
+                    for extra_pb in (hips_pb, chest_pb):
+                        if extra_pb is not None and extra_pb not in spine_fk_pbs:
+                            ex_cur = arm_world @ extra_pb.matrix
+                            _set_world_basis(extra_pb, ex_cur)
+                else:
+                    if hips_pb is not None:
+                        h_rest = rest_world[hips_pb.name]
+                        h_pos = (arm_world @ hips_pb.matrix).translation if hips_follows_torso else (h_rest.translation + t_delta)
+                        q_hips = (
+                            Quaternion(up_world, hips_yaw)
+                            @ Quaternion(fwd_world, hips_roll)
+                        ).to_matrix()
+                        m_hips = Matrix.Translation(h_pos) @ (q_hips @ h_rest.to_3x3()).to_4x4()
+                        _set_world_basis(hips_pb, m_hips)
+
+                    if chest_pb is not None:
+                        c_rest = rest_world[chest_pb.name]
+                        c_pos = (arm_world @ chest_pb.matrix).translation if chest_follows_torso else (c_rest.translation + t_delta)
+                        q_chest = (
+                            Quaternion(up_world, chest_yaw)
+                            @ Quaternion(fwd_world, chest_roll)
+                            @ Quaternion(right_world, lean_rad * 0.4)
+                        ).to_matrix()
+                        m_chest = Matrix.Translation(c_pos) @ (q_chest @ c_rest.to_3x3()).to_4x4()
+                        _set_world_basis(chest_pb, m_chest)
+
+                    bpy.context.view_layer.update()
 
                 if neck_pb is not None:
                     n_cur = arm_world @ neck_pb.matrix
@@ -703,6 +923,7 @@ def generate_rigify_human_walk_action(
                     m_hd = Matrix.Translation(hd_cur.translation) @ (q_hd @ hd_cur.to_3x3()).to_4x4()
                     _set_world_basis(head_pb, m_hd)
 
+                foot_step_data = []
                 for side, phase, foot_pb, heel_pb, toe_pb, sx in (
                     ("L", 0.0, foot_l, heel_l, toe_l, 1.0),
                     ("R", 0.5, foot_r, heel_r, toe_r, -1.0),
@@ -721,20 +942,38 @@ def generate_rigify_human_walk_action(
                     yaw_sign = sx * toe_out_rad
                     f_rot = Matrix.Rotation(yaw_sign, 3, up_world) @ f_rest.to_3x3()
                     _set_world_basis(foot_pb, Matrix.Translation(f_pos) @ f_rot.to_4x4())
+                    foot_step_data.append((foot_pb, heel_pb, toe_pb, heel_rx, toe_rx))
 
+                bpy.context.view_layer.update()
+                sampled_world_for_cache[root_pb.name].append((arm_world @ root_pb.matrix).copy())
+                sampled_world_for_cache[foot_l.name].append((arm_world @ foot_l.matrix).copy())
+                sampled_world_for_cache[foot_r.name].append((arm_world @ foot_r.matrix).copy())
+
+                for _foot_pb, heel_pb, toe_pb, heel_rx, toe_rx in foot_step_data:
                     if heel_pb is not None:
-                        b_heel = Euler((heel_rx, 0.0, 0.0), "ZXY").to_matrix().to_4x4()
-                        heel_pb.matrix_basis = b_heel
-                        basis_records[heel_pb.name].append(b_heel.copy())
+                        if use_canon_local_roll:
+                            b_heel = Euler((heel_rx, 0.0, 0.0), "ZXY").to_matrix().to_4x4()
+                            heel_pb.matrix_basis = b_heel
+                            basis_records[heel_pb.name].append(b_heel.copy())
+                        else:
+                            h_cur = arm_world @ heel_pb.matrix
+                            h_rot = Matrix.Rotation(-heel_rx, 3, right_world) @ h_cur.to_3x3()
+                            _set_world_basis(heel_pb, Matrix.Translation(h_cur.translation) @ h_rot.to_4x4())
 
                     if toe_pb is not None:
-                        t_basis = Matrix.Rotation(-toe_rx, 4, "X")
-                        toe_pb.matrix_basis = t_basis
-                        basis_records[toe_pb.name].append(t_basis.copy())
+                        if use_canon_local_roll:
+                            t_basis = Matrix.Rotation(-toe_rx, 4, "X")
+                            toe_pb.matrix_basis = t_basis
+                            basis_records[toe_pb.name].append(t_basis.copy())
+                        else:
+                            t_cur = arm_world @ toe_pb.matrix
+                            t_rot = Matrix.Rotation(-toe_rx, 3, right_world) @ t_cur.to_3x3()
+                            _set_world_basis(toe_pb, Matrix.Translation(t_cur.translation) @ t_rot.to_4x4())
 
                 if arm_mode == "FK_SWING" and arm_fk_pbs:
-                    for side, ua, fa, ha, sh in arm_fk_pbs:
-                        sign_opp = -1.0 if side == "L" else 1.0
+                    for side, pidx, ua, fa, ha, sh in arm_fk_pbs:
+                        pair_sign = 1.0 if (pidx % 2 == 0) else -1.0
+                        sign_opp = (-1.0 if side == "L" else 1.0) * pair_sign
                         sx = 1.0 if side == "L" else -1.0
 
                         if sh is not None:
@@ -795,16 +1034,18 @@ def generate_rigify_human_walk_action(
                             _set_world_basis(ha, m_ha_w)
 
                 elif arm_mode == "IK_SWING" and arm_ik_pbs:
-                    for side, hik in arm_ik_pbs:
-                        sign_opp = -1.0 if side == "L" else 1.0
+                    reach_sc = leg_len / 0.99
+                    for side, pidx, hik in arm_ik_pbs:
+                        pair_sign = 1.0 if (pidx % 2 == 0) else -1.0
+                        sign_opp = (-1.0 if side == "L" else 1.0) * pair_sign
                         sx = 1.0 if side == "L" else -1.0
                         h_rest = rest_world[hik.name]
-                        swing_y = sign_opp * 0.28 * arm_swing_mult * math.cos(2.0 * math.pi * (t - 0.04))
-                        arc_z = 0.05 * (swing_y / max(0.05, 0.28 * arm_swing_mult)) ** 2
+                        swing_y = sign_opp * 0.28 * arm_swing_mult * reach_sc * math.cos(2.0 * math.pi * (t - 0.04))
+                        arc_z = 0.05 * reach_sc * (swing_y / max(0.05 * reach_sc, 0.28 * arm_swing_mult * reach_sc)) ** 2
                         hip_side_w = (
                             arm_world.translation
                             + Vector((t_delta.x, t_delta.y, t_delta.z * 0.5))
-                            + left_world * (0.24 * sx * (leg_len / 0.99))
+                            + left_world * (0.24 * sx * reach_sc)
                             + up_world * (0.94 * leg_len + arc_z)
                             + fwd_world * swing_y
                         )
@@ -842,6 +1083,7 @@ def generate_rigify_human_walk_action(
         )
 
     action["_fw_src_ver"] = int(action.get("_fw_src_ver", 0)) + 1
+    action["_fw_fcurves_dirty"] = 0
 
     if assign_as_source:
         live_handlers.push_suppress()
@@ -881,8 +1123,9 @@ def convert_metarig_to_rigify_human(
     if context.active_object is not None and context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
 
-    for ob in context.scene.objects:
-        ob.select_set(False)
+    for ob in context.view_layer.objects:
+        if ob is not None:
+            ob.select_set(False)
     metarig_obj.select_set(True)
     context.view_layer.objects.active = metarig_obj
 
@@ -897,19 +1140,29 @@ def convert_metarig_to_rigify_human(
     if metarig_data is not None and metarig_data.users == 0:
         bpy.data.armatures.remove(metarig_data)
 
-    for ob in context.scene.objects:
-        ob.select_set(False)
+    for ob in context.view_layer.objects:
+        if ob is not None:
+            ob.select_set(False)
     rig.select_set(True)
     context.view_layer.objects.active = rig
     bpy.ops.object.mode_set(mode="POSE")
 
     for pb in rig.pose.bones:
         pb.select = False
-    for bname in ("foot_ik.L", "foot_ik.R", "root"):
+    prof = rigify_custom.inspect_rigify_profile(rig)
+    sel_names: list[str] = []
+    if prof is not None:
+        sel_names.extend(lg.end_ik for lg in prof.leg_limbs)
+        if prof.root:
+            sel_names.append(prof.root)
+    else:
+        sel_names.extend(("foot_ik.L", "foot_ik.R", "root"))
+    for bname in sel_names:
         if bname in rig.pose.bones:
             rig.pose.bones[bname].select = True
-    if "root" in rig.data.bones:
-        rig.data.bones.active = rig.data.bones["root"]
+    root_sel = prof.root if (prof is not None and prof.root) else "root"
+    if root_sel in rig.data.bones:
+        rig.data.bones.active = rig.data.bones[root_sel]
 
     bpy.context.view_layer.update()
     return rig
@@ -927,5 +1180,26 @@ def spawn_rigify_human_rig(context: bpy.types.Context) -> bpy.types.Object:
     metarig = context.active_object or (new_objs[0] if new_objs else None)
     if metarig is None or metarig.type != "ARMATURE":
         raise RuntimeError("Failed to add Rigify Human Metarig.")
+
+    return convert_metarig_to_rigify_human(context, metarig)
+
+
+def spawn_rigify_quadruped_rig(context: bpy.types.Context) -> bpy.types.Object:
+    """Add Blender's Rigify Wolf Metarig (or Basic Quadruped), generate, and select feet + root."""
+    _ensure_rigify_enabled()
+    if context.active_object is not None and context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    before_objs = set(bpy.data.objects)
+    if hasattr(bpy.ops.object, "armature_wolf_metarig_add"):
+        bpy.ops.object.armature_wolf_metarig_add()
+    elif hasattr(bpy.ops.object, "armature_basic_quadruped_metarig_add"):
+        bpy.ops.object.armature_basic_quadruped_metarig_add()
+    else:
+        raise RuntimeError("No Rigify quadruped metarig operator available.")
+    new_objs = [o for o in bpy.data.objects if o not in before_objs]
+    metarig = context.active_object or (new_objs[0] if new_objs else None)
+    if metarig is None or metarig.type != "ARMATURE":
+        raise RuntimeError("Failed to add Rigify Quadruped Metarig.")
 
     return convert_metarig_to_rigify_human(context, metarig)

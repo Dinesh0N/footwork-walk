@@ -1429,6 +1429,7 @@ def test_p_rust_backend_100x_realtime_benchmark():
     fc_foot_z = bag.fcurves.find(compat.pose_bone_data_path("foot_ik.L", "location"), index=2)
     z_before = [float(fc_foot_z.evaluate(float(f))) for f in range(1, 241)]
 
+    setup.stride_length = 0.72
     slider_times_ms = []
     for attr, val in (
         ("stride_length", 0.96),
@@ -2042,6 +2043,372 @@ def test_u_style_presets_path_presets_and_ux_operators():
     print("  PASS: Test U")
 
 
+def test_v_custom_renamed_scaled_and_nonstandard_rigify_rigs():
+    print("[Test V] Custom Renamed/Scaled Dwarf Rigify & Deleted-rig_ui/Custom-Roll/FK-Spine Rigify...")
+    import math
+    from footwork_walk import rig_analyzer, rigify_custom
+
+    # 1. Renamed + 0.62x Dwarf-scaled Rigify Human
+    scene = reset_scene()
+    scene.frame_start = 1
+    scene.frame_end = 96
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN") == {"FINISHED"}
+    arm = bpy.context.active_object
+    bpy.ops.object.mode_set(mode="OBJECT")
+    arm.scale = (0.62, 0.62, 0.62)
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+
+    rename_map = {
+        "root": "master_root",
+        "torso": "pelvis_ctrl",
+        "foot_ik.L": "boot.L",
+        "foot_ik.R": "boot.R",
+        "foot_heel_ik.L": "boot_heel_ik.L",
+        "foot_heel_ik.R": "boot_heel_ik.R",
+        "toe_ik.L": "boot_toe_ik.L",
+        "toe_ik.R": "boot_toe_ik.R",
+        "thigh_parent.L": "leg_up_parent.L",
+        "thigh_parent.R": "leg_up_parent.R",
+        "thigh_fk.L": "leg_up_fk.L",
+        "thigh_fk.R": "leg_up_fk.R",
+        "shin_fk.L": "leg_lo_fk.L",
+        "shin_fk.R": "leg_lo_fk.R",
+        "foot_fk.L": "boot_fk.L",
+        "foot_fk.R": "boot_fk.R",
+        "upper_arm_fk.L": "arm_up_fk.L",
+        "upper_arm_fk.R": "arm_up_fk.R",
+        "forearm_fk.L": "arm_lo_fk.L",
+        "forearm_fk.R": "arm_lo_fk.R",
+        "shoulder.L": "clavicle.L",
+        "shoulder.R": "clavicle.R",
+    }
+    for old_n, new_n in rename_map.items():
+        if old_n in arm.data.bones:
+            arm.data.bones[old_n].name = new_n
+    for txt in list(bpy.data.texts):
+        bpy.data.texts.remove(txt)
+    if "rig_ui" in arm.data:
+        del arm.data["rig_ui"]
+    rigify_custom.clear_caches()
+    rig_analyzer.clear_caches()
+
+    prof1 = rigify_custom.inspect_rigify_profile(arm)
+    assert prof1 is not None and prof1.is_biped, f"Expected renamed Dwarf Rigify biped, got {prof1}"
+    det1 = rig_analyzer.auto_detect_rig_controls(arm)
+    assert det1["root"] is not None and det1["root"].name == "master_root", f"Bad root: {det1}"
+    fnames1 = [b.name for b in det1["feet"]]
+    assert set(fnames1) == {"boot.L", "boot.R"}, f"Bad feet: {fnames1}"
+    setup1 = scene.footwork_state.setups[scene.footwork_state.active_setup_index]
+    setup1.root_bone = det1["root"].name
+    setup1.pelvis_bone = det1["pelvis"].name if det1["pelvis"] else ""
+    setup1.foot_bones.clear()
+    for b in det1["feet"]:
+        setup1.foot_bones.add().bone_name = b.name
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    d1, _c1, _p1, _rp1, _rr1, _fp1 = measure_evaluated_stance_drift(scene, arm, ["boot.L", "boot.R"], 1, 96)
+    assert d1 < 0.0010, f"Renamed Dwarf Rigify drift too high: {d1*1000:.4f}mm"
+    assert bpy.ops.footwork.apply_mocap_preset(preset="STANDARD_WALK") == {"FINISHED"}
+    d1_mc, _c1m, _p1m, _rp1m, _rr1m, _fp1m = measure_evaluated_stance_drift(scene, arm, ["boot.L", "boot.R"], 1, 96)
+    assert d1_mc < 0.0011, f"Renamed Dwarf Rigify STANDARD_WALK drift too high: {d1_mc*1000:.4f}mm"
+
+    # 2. Deleted rig_ui.py + custom heel/toe/arm bone rolls + no hips/chest (FK-only spine)
+    scene2 = reset_scene()
+    scene2.frame_start = 1
+    scene2.frame_end = 96
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN") == {"FINISHED"}
+    arm2 = bpy.context.active_object
+    for txt in list(bpy.data.texts):
+        bpy.data.texts.remove(txt)
+    if "rig_ui" in arm2.data:
+        del arm2.data["rig_ui"]
+    bpy.ops.object.mode_set(mode="EDIT")
+    ebs = arm2.data.edit_bones
+    for bname, droll in (
+        ("foot_heel_ik.L", math.pi * 0.5),
+        ("foot_heel_ik.R", math.pi * 0.5),
+        ("toe_ik.L", math.pi * 0.5),
+        ("toe_ik.R", math.pi * 0.5),
+        ("upper_arm_fk.L", 0.8),
+        ("upper_arm_fk.R", -0.8),
+    ):
+        if bname in ebs:
+            ebs[bname].roll += droll
+    # Remove hips/chest super-controls so solver drives chained spine_fk.* bones
+    for rm_name in ("hips", "chest"):
+        if rm_name in ebs:
+            ebs.remove(ebs[rm_name])
+    bpy.ops.object.mode_set(mode="OBJECT")
+    rigify_custom.clear_caches()
+    rig_analyzer.clear_caches()
+
+    prof2 = rigify_custom.inspect_rigify_profile(arm2)
+    assert prof2 is not None and prof2.is_biped, f"Expected non-standard biped profile, got {prof2}"
+    assert not prof2.is_canonical_22_layout, "Custom bone rolls should disable canonical 22-slot Rust path"
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    d2, _c2, _p2, _rp2, _rr2, _fp2 = measure_evaluated_stance_drift(scene2, arm2, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    assert d2 < 0.0010, f"Custom-roll/FK-spine Rigify drift too high: {d2*1000:.4f}mm"
+
+    print(
+        f"  DwarfRenamedDrift={d1*1000:.4f}mm (mocap={d1_mc*1000:.4f}mm, canon={prof1.is_canonical_22_layout}) | "
+        f"CustomRollFKSpineDrift={d2*1000:.4f}mm (canon={prof2.is_canonical_22_layout}, spine_fks={len(prof2.spine_fks)})"
+    )
+    print("  PASS: Test V")
+
+
+def test_w_rigify_quadrupeds_wolf_horse_cat():
+    print("[Test W] Rigify Quadrupeds (Wolf 823 bones & Cat 760 bones with hand_ik paws)...")
+    from footwork_walk import rig_analyzer, rigify_custom, rigify_human
+
+    # 1. Rigify Wolf via add-on spawner
+    scene = reset_scene()
+    scene.frame_start = 1
+    scene.frame_end = 120
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_QUAD") == {"FINISHED"}
+    wolf = bpy.context.active_object
+    setup_w = scene.footwork_state.setups[scene.footwork_state.active_setup_index]
+    assert rig_analyzer.is_rigify_rig(wolf), "Wolf should be detected as Rigify rig"
+    assert not rig_analyzer.is_rigify_human_rig(wolf), "Wolf must NOT be misclassified as Rigify Human"
+    assert len(setup_w.foot_bones) == 4, f"Expected 4 Wolf feet, got {[s.bone_name for s in setup_w.foot_bones]}"
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    w_prof = rigify_custom.inspect_rigify_profile(wolf)
+    for lg in w_prof.leg_limbs:
+        tp = wolf.pose.bones[lg.prop_bone]
+        assert float(tp.get("IK_FK", 1.0)) < 0.01, f"Wolf {lg.prop_bone} IK_FK != 0"
+        assert float(tp.get("IK_Stretch", 1.0)) < 0.01, f"Wolf {lg.prop_bone} IK_Stretch != 0"
+    wolf_feet = [s.bone_name for s in setup_w.foot_bones]
+    dw, _cw, _pw, rpw, _rrw, _fpw = measure_evaluated_stance_drift(scene, wolf, wolf_feet, 1, 120)
+    w_travel = (rpw[-1] - rpw[0]).length
+    wolf_nbones = len(wolf.data.bones)
+    assert w_travel > 3.0, f"Wolf travel too short: {w_travel:.2f}m"
+    assert dw < 0.0011, f"Wolf stance drift too high: {dw*1000:.4f}mm"
+
+    # 2. Rigify Cat (front paws named hand_ik.L/R!)
+    scene2 = reset_scene()
+    scene2.frame_start = 1
+    scene2.frame_end = 120
+    rigify_human._ensure_rigify_enabled()
+    bpy.ops.object.armature_cat_metarig_add()
+    cat_meta = bpy.context.active_object
+    cat = rigify_human.convert_metarig_to_rigify_human(bpy.context, cat_meta)
+    assert rig_analyzer.is_rigify_rig(cat), "Cat should be detected as Rigify rig"
+    assert not rig_analyzer.is_rigify_human_rig(cat), "Cat must NOT be misclassified as Rigify Human"
+    cat_det = rig_analyzer.auto_detect_rig_controls(cat)
+    cat_feet = [b.name for b in cat_det["feet"]]
+    assert len(cat_feet) == 4, f"Expected 4 Cat feet (incl hand_ik paws), got {cat_feet}"
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    dc, _cc, _pc, rpc, _rrc, _fpc = measure_evaluated_stance_drift(scene2, cat, cat_feet, 1, 120)
+    c_travel = (rpc[-1] - rpc[0]).length
+    # Rigify Cat is a realistic 28.8cm-tall house cat (pelvis_z=0.239m, stride=0.184m -> ~1.20m in 120f)
+    assert c_travel > 1.0, f"Cat travel too short: {c_travel:.2f}m"
+    assert dc < 0.0011, f"Cat stance drift too high: {dc*1000:.4f}mm"
+
+    print(
+        f"  Wolf({wolf_nbones}b): feet={wolf_feet} Travel={w_travel:.2f}m Drift={dw*1000:.4f}mm | "
+        f"Cat({len(cat.data.bones)}b): feet={cat_feet} Travel={c_travel:.2f}m Drift={dc*1000:.4f}mm"
+    )
+    print("  PASS: Test W")
+
+
+def test_x_b_retarget_rigify_mocap_library_blend_import_and_mixamo_retarget():
+    print("[Test X] B_retarget_rigify Mocap Library, .blend Import & Mixamo T-Pose Retarget...")
+    import os
+    import tempfile
+    from mathutils import Euler, Vector
+    from footwork_walk import compat, rigify_custom, rigify_retarget
+
+    # 1. Standard Rigify Human + bundled mocap clips
+    scene = reset_scene()
+    scene.frame_start = 1
+    scene.frame_end = 120
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN") == {"FINISHED"}
+    arm = bpy.context.active_object
+    setup = scene.footwork_state.setups[scene.footwork_state.active_setup_index]
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+
+    clip_drifts = {}
+    for mk in ("STANDARD_WALK", "CATWALK", "BRIEFCASE_WALK", "WALK_LEFT_TURN"):
+        assert bpy.ops.footwork.apply_mocap_preset(preset=mk) == {"FINISHED"}
+        assert setup.source_action is not None and setup.source_action.get("_fw_retarget_ready") == 1
+        if mk == "BRIEFCASE_WALK":
+            slot = compat.find_object_slot(setup.source_action, arm)
+            bag = compat.get_channelbag(setup.source_action, slot)
+            finger_fcs = [fc for fc in bag.fcurves if any(k in fc.data_path for k in ("f_index", "thumb", "f_middle", "f_ring", "f_pinky"))]
+            assert len(finger_fcs) > 0, "BRIEFCASE_WALK should preserve animated finger F-curves"
+        d_m, _c, _p, _rp, _rr, _fp = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 120)
+        assert d_m < 0.0011, f"Mocap preset {mk} drift too high: {d_m*1000:.4f}mm"
+        clip_drifts[mk] = d_m * 1000.0
+
+    # 2. Switch back from mocap to procedural ENERGETIC preset
+    assert bpy.ops.footwork.apply_style_preset(style="ENERGETIC") == {"FINISHED"}
+    assert setup.mocap_preset == "NONE", "apply_style_preset should clear mocap_preset"
+    assert setup.source_action.name.startswith("FW_SrcWalk_"), f"Expected FW_SrcWalk_ after preset switch, got {setup.source_action.name}"
+    d_en, _c, _p, _rp, _rr, _fp = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 120)
+    assert d_en < 0.0011, f"ENERGETIC after mocap drift too high: {d_en*1000:.4f}mm"
+
+    # 3. Dwarf (0.62x) custom Rigify with DWARF_WALK & STANDARD_WALK
+    scene_d = reset_scene()
+    scene_d.frame_start = 1
+    scene_d.frame_end = 96
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN") == {"FINISHED"}
+    dwarf = bpy.context.active_object
+    bpy.ops.object.mode_set(mode="OBJECT")
+    dwarf.scale = (0.62, 0.62, 0.62)
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    setup_d = scene_d.footwork_state.setups[scene_d.footwork_state.active_setup_index]
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    assert bpy.ops.footwork.apply_mocap_preset(preset="DWARF_WALK") == {"FINISHED"}
+    d_dw, _c, _p, _rp, _rr, _fp = measure_evaluated_stance_drift(scene_d, dwarf, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    assert d_dw < 0.0011, f"Dwarf DWARF_WALK drift too high: {d_dw*1000:.4f}mm"
+
+    # 4. Self-contained temp .blend import of raw FK/root-motion action
+    scene_b = reset_scene()
+    scene_b.frame_start = 1
+    scene_b.frame_end = 96
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN") == {"FINISHED"}
+    arm_b = bpy.context.active_object
+    setup_b = scene_b.footwork_state.setups[scene_b.footwork_state.active_setup_index]
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    prof_b = rigify_custom.inspect_rigify_profile(arm_b)
+    lib_b = rigify_retarget._load_npz_library()
+    raw_act = rigify_retarget.remap_canonical_rigify_channels_to_profile(
+        arm_b, prof_b, lib_b["clips"]["rig_Standard_Walk"], "TempRawFKWalk", auto_scale=True
+    )
+    fd, tmp_blend = tempfile.mkstemp(suffix=".blend")
+    os.close(fd)
+    try:
+        bpy.data.libraries.write(tmp_blend, {raw_act}, fake_user=True)
+        bpy.data.actions.remove(raw_act, do_unlink=True)
+        assert bpy.ops.footwork.import_blend_walk_action(filepath=tmp_blend, action_name="TempRawFKWalk") == {"FINISHED"}
+        assert setup_b.source_action is not None and setup_b.source_action.get("_fw_retarget_ready") == 1
+        assert float(arm_b.pose.bones["thigh_parent.L"].get("IK_FK", 1.0)) < 0.01
+        d_imp, _c, _p, _rp, _rr, _fp = measure_evaluated_stance_drift(scene_b, arm_b, ["foot_ik.L", "foot_ik.R"], 1, 96)
+        assert d_imp < 0.0011, f"Imported .blend raw FK walk drift too high: {d_imp*1000:.4f}mm"
+    finally:
+        if os.path.exists(tmp_blend):
+            os.remove(tmp_blend)
+
+    # 5. Synthetic Mixamo T-Pose armature -> Custom Rigify retarget
+    scene_m = reset_scene()
+    scene_m.frame_start = 1
+    scene_m.frame_end = 96
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN") == {"FINISHED"}
+    dst_rig = bpy.context.active_object
+    setup_m = scene_m.footwork_state.setups[scene_m.footwork_state.active_setup_index]
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    mix_data = bpy.data.armatures.new("Mixamo_Src")
+    mix_obj = bpy.data.objects.new("Mixamo_Src", mix_data)
+    scene_m.collection.objects.link(mix_obj)
+    for ob in scene_m.objects:
+        ob.select_set(False)
+    mix_obj.select_set(True)
+    bpy.context.view_layer.objects.active = mix_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = mix_data.edit_bones
+
+    def _mb(nm, h, t, par=None):
+        b = eb.new(nm)
+        b.head = Vector(h)
+        b.tail = Vector(t)
+        if par is not None:
+            b.parent = par
+        return b
+
+    b_hip = _mb("mixamorig:Hips", (0.0, 0.0, 0.96), (0.0, 0.0, 1.12))
+    b_sp1 = _mb("mixamorig:Spine", (0.0, 0.0, 1.12), (0.0, 0.0, 1.32), b_hip)
+    b_sp2 = _mb("mixamorig:Spine2", (0.0, 0.0, 1.32), (0.0, 0.0, 1.50), b_sp1)
+    b_nk = _mb("mixamorig:Neck", (0.0, 0.0, 1.50), (0.0, 0.0, 1.60), b_sp2)
+    _mb("mixamorig:Head", (0.0, 0.0, 1.60), (0.0, 0.0, 1.78), b_nk)
+    # T-Pose horizontal arms (+X = L, -X = R)
+    b_sl = _mb("mixamorig:LeftShoulder", (0.05, 0.0, 1.46), (0.18, 0.0, 1.46), b_sp2)
+    b_al = _mb("mixamorig:LeftArm", (0.18, 0.0, 1.46), (0.46, 0.0, 1.46), b_sl)
+    b_fl = _mb("mixamorig:LeftForeArm", (0.46, 0.0, 1.46), (0.72, 0.0, 1.46), b_al)
+    _mb("mixamorig:LeftHand", (0.72, 0.0, 1.46), (0.84, 0.0, 1.46), b_fl)
+    b_sr = _mb("mixamorig:RightShoulder", (-0.05, 0.0, 1.46), (-0.18, 0.0, 1.46), b_sp2)
+    b_ar = _mb("mixamorig:RightArm", (-0.18, 0.0, 1.46), (-0.46, 0.0, 1.46), b_sr)
+    b_fr = _mb("mixamorig:RightForeArm", (-0.46, 0.0, 1.46), (-0.72, 0.0, 1.46), b_ar)
+    _mb("mixamorig:RightHand", (-0.72, 0.0, 1.46), (-0.84, 0.0, 1.46), b_fr)
+    for side, sx in (("Left", 0.10), ("Right", -0.10)):
+        ul = _mb(f"mixamorig:{side}UpLeg", (sx, 0.0, 0.96), (sx, 0.0, 0.50), b_hip)
+        ll = _mb(f"mixamorig:{side}Leg", (sx, 0.0, 0.50), (sx, 0.0, 0.06), ul)
+        ft = _mb(f"mixamorig:{side}Foot", (sx, 0.0, 0.06), (sx, -0.14, 0.0), ll)
+        _mb(f"mixamorig:{side}ToeBase", (sx, -0.14, 0.0), (sx, -0.24, 0.0), ft)
+    bpy.ops.object.mode_set(mode="POSE")
+
+    mix_act, _mslot, m_bag = compat.ensure_object_action(mix_obj, "Mixamo_Walk", clear_existing=True, use_fake_user=True)
+    import math
+    from mathutils import Matrix
+    for k in range(25):
+        u = float(k) / 24.0
+        # Reset pose per frame before setting hierarchical world-space rotations
+        for pb in mix_obj.pose.bones:
+            pb.matrix_basis = Matrix.Identity(4)
+        bpy.context.view_layer.update()
+        # Lower arms from T-Pose by ~75 deg around world Y (horizontal -> down beside hips)
+        for nm, sgn, phase in (("mixamorig:LeftArm", 1.0, 0.0), ("mixamorig:RightArm", -1.0, 0.5)):
+            pb = mix_obj.pose.bones[nm]
+            m_rest = pb.bone.matrix_local
+            q_low = Matrix.Rotation(sgn * math.radians(75.0), 3, "Y") @ Matrix.Rotation(math.radians(15.0 * math.sin(2.0 * math.pi * (u + phase))), 3, "X")
+            m_w = Matrix.Translation(m_rest.translation) @ (q_low @ m_rest.to_3x3()).to_4x4()
+            b = mix_obj.convert_space(pose_bone=pb, matrix=m_w, from_space="WORLD", to_space="LOCAL")
+            pb.matrix_basis = b
+            pb.rotation_mode = "QUATERNION"
+            pb.rotation_quaternion = b.to_quaternion()
+            pb.keyframe_insert("rotation_quaternion", frame=1 + k)
+        hp = mix_obj.pose.bones["mixamorig:Hips"]
+        hp.location = Vector((0.0, -1.2 * u, 0.03 * abs(math.sin(2.0 * math.pi * u))))
+        hp.keyframe_insert("location", frame=1 + k)
+        bpy.context.view_layer.update()
+        for thigh_nm, knee_nm, phase in (
+            ("mixamorig:LeftUpLeg", "mixamorig:LeftLeg", 0.0),
+            ("mixamorig:RightUpLeg", "mixamorig:RightLeg", 0.5),
+        ):
+            th_pb = mix_obj.pose.bones[thigh_nm]
+            sw = math.radians(22.0) * math.sin(2.0 * math.pi * (u + phase))
+            th_cur = th_pb.matrix
+            m_th_w = Matrix.Translation(th_cur.translation) @ (Matrix.Rotation(sw, 3, "X") @ th_cur.to_3x3()).to_4x4()
+            b_th = mix_obj.convert_space(pose_bone=th_pb, matrix=m_th_w, from_space="WORLD", to_space="LOCAL")
+            th_pb.matrix_basis = b_th
+            th_pb.rotation_mode = "QUATERNION"
+            th_pb.rotation_quaternion = b_th.to_quaternion()
+            th_pb.keyframe_insert("rotation_quaternion", frame=1 + k)
+            bpy.context.view_layer.update()
+
+            kn_pb = mix_obj.pose.bones[knee_nm]
+            knee_bend = math.radians(30.0) * max(0.0, math.cos(2.0 * math.pi * (u + phase)))
+            kn_cur = kn_pb.matrix
+            m_kn_w = Matrix.Translation(kn_cur.translation) @ (Matrix.Rotation(-knee_bend, 3, "X") @ kn_cur.to_3x3()).to_4x4()
+            b_kn = mix_obj.convert_space(pose_bone=kn_pb, matrix=m_kn_w, from_space="WORLD", to_space="LOCAL")
+            kn_pb.matrix_basis = b_kn
+            kn_pb.rotation_mode = "QUATERNION"
+            kn_pb.rotation_quaternion = b_kn.to_quaternion()
+            kn_pb.keyframe_insert("rotation_quaternion", frame=1 + k)
+
+    # Retarget onto dst_rig
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for ob in scene_m.objects:
+        ob.select_set(False)
+    dst_rig.select_set(True)
+    bpy.context.view_layer.objects.active = dst_rig
+    setup_m.retarget_source_armature = mix_obj
+    assert bpy.ops.footwork.retarget_to_rigify() == {"FINISHED"}
+    scene_m.frame_set(1)
+    dg_m = bpy.context.evaluated_depsgraph_get()
+    eval_dst = dst_rig.evaluated_get(dg_m)
+    ua_l_dir = (eval_dst.pose.bones["upper_arm_fk.L"].matrix.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+    assert ua_l_dir.z < -0.5, f"T-Pose->A-Pose Mixamo arm did not lower onto Rigify (dir={tuple(round(v, 3) for v in ua_l_dir)})"
+    d_mix, _c, _p, _rp, _rr, _fp = measure_evaluated_stance_drift(scene_m, dst_rig, ["foot_ik.L", "foot_ik.R"], 1, 96)
+    assert d_mix < 0.0011, f"Mixamo retarget drift too high: {d_mix*1000:.4f}mm"
+
+    print(
+        f"  MocapDrifts={{{', '.join(f'{k}:{v:.4f}mm' for k,v in clip_drifts.items())}}} | "
+        f"BackToEnergetic={d_en*1000:.4f}mm | Dwarf={d_dw*1000:.4f}mm | BlendImport={d_imp*1000:.4f}mm | "
+        f"MixamoRetarget={d_mix*1000:.4f}mm (ua_l.z={ua_l_dir.z:.3f})"
+    )
+    print("  PASS: Test X")
+
+
 if __name__ == "__main__":
     test_lifecycle()
     test_a_static_biped_quick_walk()
@@ -2065,4 +2432,7 @@ if __name__ == "__main__":
     test_s_adaptive_slope_impact_weight_and_foot_collision_guard()
     test_t_all_inputs_realtime_live_and_new_biomechanics()
     test_u_style_presets_path_presets_and_ux_operators()
+    test_v_custom_renamed_scaled_and_nonstandard_rigify_rigs()
+    test_w_rigify_quadrupeds_wolf_horse_cat()
+    test_x_b_retarget_rigify_mocap_library_blend_import_and_mixamo_retarget()
     print("\nALL FOOTWORK BLENDER 5.3.1 TESTS PASSED SUCCESSFULLY!")

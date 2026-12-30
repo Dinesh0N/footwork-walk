@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""3D Viewport Sidebar UI panels and lists for FootWork Walk Path v2.1.0."""
+"""3D Viewport Sidebar UI panels and lists for FootWork Walk Path v2.2.0."""
 
 from __future__ import annotations
 
 import bpy
 
-from . import library_rigs, properties, rig_analyzer, rust_backend
+from . import library_rigs, properties, rig_analyzer, rigify_custom, rust_backend
 
 
 class FOOTWORK_UL_setup_list(bpy.types.UIList):
@@ -134,11 +134,11 @@ class FOOTWORK_PT_main(bpy.types.Panel):
         if rust_backend.is_available():
             if setup is not None and setup.last_step_count > 0:
                 bar.label(
-                    text=f"Rust v2.1 • {setup.last_solve_ms:.2f} ms",
+                    text=f"Rust v2.2 • {setup.last_solve_ms:.2f} ms",
                     icon="LIGHT_SUN",
                 )
             else:
-                bar.label(text="Rust Native v2.1", icon="LIGHT_SUN")
+                bar.label(text="Rust Native v2.2", icon="LIGHT_SUN")
         else:
             bar.label(text="Python Fallback", icon="INFO")
 
@@ -197,12 +197,19 @@ class FOOTWORK_PT_main(bpy.types.Panel):
             box.label(text="1. Select Feet + Root (or Linked Rig)")
             box.label(text="2. Click 'Create Walk Path' above")
             col_rig = layout.column(align=True)
-            op_r = col_rig.operator(
+            rr_rig = col_rig.row(align=True)
+            op_r = rr_rig.operator(
                 "footwork.create_demo_rig",
-                text="Spawn Rigify Human",
+                text="Rigify Human",
                 icon="USER",
             )
             op_r.rig_kind = "RIGIFY_HUMAN"
+            op_rq = rr_rig.operator(
+                "footwork.create_demo_rig",
+                text="Rigify Wolf",
+                icon="OUTLINER_OB_ARMATURE",
+            )
+            op_rq.rig_kind = "RIGIFY_QUAD"
             row = col_rig.row(align=True)
             op_b = row.operator(
                 "footwork.create_demo_rig", text="Demo Biped", icon="OUTLINER_OB_ARMATURE"
@@ -235,8 +242,10 @@ class FOOTWORK_PT_main(bpy.types.Panel):
             sw_col.operator("footwork.remove_setup", text="", icon="X")
         elif setup.armature_object is not None:
             id_row = layout.row(align=True)
-            if rig_analyzer.is_rigify_human_rig(setup.armature_object):
-                id_row.label(text=f"{setup.armature_object.name} (Rigify)", icon="CHECKBOX_HLT")
+            rprof = rigify_custom.inspect_rigify_profile(setup.armature_object)
+            if rprof is not None:
+                badge = f"Rigify {len(rprof.leg_limbs)}L/{len(rprof.arm_limbs)}A" if rprof.arm_limbs else f"Rigify {len(rprof.leg_limbs)}L"
+                id_row.label(text=f"{setup.armature_object.name} ({badge})", icon="CHECKBOX_HLT")
             elif getattr(setup.armature_object, "override_library", None) is not None:
                 id_row.label(
                     text=f"{setup.armature_object.name} (Override)",
@@ -356,9 +365,12 @@ class FOOTWORK_PT_gait(bpy.types.Panel):
         core_box.prop(setup, "spine_twist_amount")
 
         # Rigify Human Biomechanics
-        if setup.armature_object is not None and rig_analyzer.is_rigify_human_rig(
-            setup.armature_object
-        ):
+        rprof = (
+            rigify_custom.inspect_rigify_profile(setup.armature_object)
+            if setup.armature_object is not None
+            else None
+        )
+        if rprof is not None and rprof.is_biped:
             rf_box = layout.box()
             rf_box.label(text="Rigify Human Controls", icon="ARMATURE_DATA")
             rf_box.prop(setup, "rigify_arm_mode")
@@ -372,6 +384,40 @@ class FOOTWORK_PT_gait(bpy.types.Panel):
             rf_box.prop(setup, "step_width_offset")
             rf_box.prop(setup, "toe_out_deg")
             rf_box.prop(setup, "rigify_disable_ik_stretch")
+
+        if rprof is not None:
+            m_box = layout.box()
+            m_box.label(text="Mocap Walk Library & Retarget", icon="POSE_HLT")
+            if rprof.is_biped:
+                m_box.prop(setup, "mocap_preset")
+                m_row1 = m_box.row(align=True)
+                for mk, lbl in (("STANDARD_WALK", "Standard"), ("CATWALK", "Catwalk"), ("HAPPY_WALK", "Happy")):
+                    op_m = m_row1.operator("footwork.apply_mocap_preset", text=lbl)
+                    op_m.preset = mk
+                m_row2 = m_box.row(align=True)
+                for mk, lbl in (("SWAGGER_WALK", "Swagger"), ("DWARF_WALK", "Dwarf"), ("BRIEFCASE_WALK", "Briefcase")):
+                    op_m = m_row2.operator("footwork.apply_mocap_preset", text=lbl)
+                    op_m.preset = mk
+            m_box.prop(setup, "retarget_auto_scale")
+            m_box.prop(setup, "retarget_seamless_loop")
+            c_row = m_box.row(align=True)
+            c_row.operator(
+                "footwork.convert_retargeted_action",
+                text="Convert FK Walk",
+                icon="CONSTRAINT_BONE",
+            )
+            c_row.operator(
+                "footwork.import_blend_walk_action",
+                text="Import .blend",
+                icon="FILE_BLEND",
+            )
+            if rprof.is_biped:
+                m_box.prop(setup, "retarget_source_armature")
+                m_box.operator(
+                    "footwork.retarget_to_rigify",
+                    text="Retarget Armature to Rigify",
+                    icon="MOD_ARMATURE",
+                )
 
         # Organic Naturalness & Foot Pinning
         nat_box = layout.box()
@@ -757,12 +803,19 @@ class FOOTWORK_PT_bake_tools(bpy.types.Panel):
         d_box = layout.box()
         d_box.label(text="Spawn Test Rigs", icon="OUTLINER_OB_ARMATURE")
         col_rig = d_box.column(align=True)
-        op_r = col_rig.operator(
+        rr_rig = col_rig.row(align=True)
+        op_r = rr_rig.operator(
             "footwork.create_demo_rig",
-            text="Spawn Rigify Human",
+            text="Rigify Human",
             icon="USER",
         )
         op_r.rig_kind = "RIGIFY_HUMAN"
+        op_rq = rr_rig.operator(
+            "footwork.create_demo_rig",
+            text="Rigify Wolf",
+            icon="OUTLINER_OB_ARMATURE",
+        )
+        op_rq.rig_kind = "RIGIFY_QUAD"
         row = col_rig.row(align=True)
         op_b = row.operator(
             "footwork.create_demo_rig", text="Demo Biped", icon="OUTLINER_OB_ARMATURE"

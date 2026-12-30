@@ -10,7 +10,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
-from . import compat, rig_analyzer, rust_backend
+from . import compat, rig_analyzer, rigify_custom, rust_backend
 
 
 _GAIT_PARAMS = {
@@ -176,7 +176,8 @@ def generate_procedural_walk_action(
     ``action_name`` overrides the default ``FW_SrcWalk_<rig>`` name (used for gait
     variants). When ``assign_as_source`` is False, ``setup.source_action`` is left untouched.
     """
-    if rig_analyzer.is_rigify_human_rig(arm_obj):
+    rigify_prof = rigify_custom.inspect_rigify_profile(arm_obj)
+    if rigify_prof is not None and rigify_prof.is_biped:
         from . import rigify_human
 
         return rigify_human.generate_rigify_human_walk_action(
@@ -187,6 +188,7 @@ def generate_procedural_walk_action(
             assign_as_source=assign_as_source,
             prime_cache_name=prime_cache_name,
             write_action_fcurves=write_action_fcurves,
+            profile=rigify_prof,
         )
 
     from . import footwork_solver, live_handlers
@@ -226,6 +228,8 @@ def generate_procedural_walk_action(
     pelvis_pb: Optional[bpy.types.PoseBone] = None
     if setup.pelvis_bone and setup.pelvis_bone in arm_obj.pose.bones:
         pelvis_pb = arm_obj.pose.bones[setup.pelvis_bone]
+    elif rigify_prof is not None and rigify_prof.torso and rigify_prof.torso in arm_obj.pose.bones:
+        pelvis_pb = arm_obj.pose.bones[rigify_prof.torso]
     else:
         detected = rig_analyzer.auto_detect_rig_controls(arm_obj)
         pelvis_pb = detected.get("pelvis")
@@ -254,6 +258,21 @@ def generate_procedural_walk_action(
 
     cycle_frames = max(8, int(setup.cycle_frames))
     frames = [float(1 + k) for k in range(cycle_frames + 1)]
+
+    prop_keys: set[tuple[str, int]] = set()
+    prop_specs: list[tuple[str, int, str, float]] = []
+    if rigify_prof is not None:
+        prop_keys, prop_specs = rigify_custom.configure_profile_limb_switches(
+            arm_obj,
+            rigify_prof,
+            bag,
+            frames,
+            arm_mode="KEEP",
+            disable_ik_stretch=bool(getattr(setup, "rigify_disable_ik_stretch", True)),
+            write_fcurves=False,
+            return_specs=True,
+            action=action,
+        )
     stride = float(setup.stride_length)
     step_h = float(setup.step_height)
     bob_amp = float(setup.hip_bob)
@@ -356,7 +375,7 @@ def generate_procedural_walk_action(
                     tracked_pbs,
                     basis_arr,
                     frames_f32,
-                    (),
+                    prop_specs,
                     interpolation="LINEAR",
                     skip_zero_location=False,
                     solved_set=solved_tracked,
@@ -490,8 +509,23 @@ def generate_procedural_walk_action(
     keep_bones = {pb.name for pb in tracked_pbs}
     for fc in list(bag.fcurves):
         bn, sfx = compat.extract_pose_bone_from_data_path(fc.data_path)
+        if (fc.data_path, fc.array_index) in prop_keys:
+            continue
         if bn not in keep_bones or sfx not in compat.TRANSFORM_SUFFIXES:
             bag.fcurves.remove(fc)
+
+    if prop_specs:
+        first_f = [frames[0], frames[-1]] if len(frames) > 1 else [frames[0]]
+        for dp, arr_idx, gname, fval in prop_specs:
+            compat.write_fcurve_samples(
+                bag,
+                dp,
+                arr_idx,
+                first_f,
+                [fval] * len(first_f),
+                group_name=gname,
+                interpolation="CONSTANT",
+            )
 
     interp = "LINEAR" if used_rust else "BEZIER"
     for pb in tracked_pbs:

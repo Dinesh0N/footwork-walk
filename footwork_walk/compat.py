@@ -40,6 +40,8 @@ def extract_pose_bone_from_data_path(data_path: str) -> tuple[Optional[str], str
 def pose_bone_data_path(bone_name: str, prop: str) -> str:
     """Build safe RNA data_path for a pose bone property."""
     escaped = bone_name.replace("\\", "\\\\").replace('"', '\\"')
+    if prop.startswith("[") or prop.startswith("."):
+        return f'pose.bones["{escaped}"]{prop}'
     return f'pose.bones["{escaped}"].{prop}'
 
 

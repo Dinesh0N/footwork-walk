@@ -126,31 +126,18 @@ def _is_helper_name(name: str) -> bool:
 
 
 def is_rigify_rig(arm_obj: Optional[bpy.types.Object]) -> bool:
-    """Return True if ``arm_obj`` is a generated Rigify rig."""
-    if arm_obj is None or arm_obj.type != "ARMATURE" or arm_obj.data is None:
-        return False
-    if "rig_id" in arm_obj.data:
-        return True
-    pbs = arm_obj.pose.bones
-    return "root" in pbs and "torso" in pbs and ("foot_ik.L" in pbs or "foot_ik.R" in pbs)
+    """Return True if ``arm_obj`` is any generated Rigify rig."""
+    from . import rigify_custom
+
+    return rigify_custom.inspect_rigify_profile(arm_obj) is not None
 
 
 def is_rigify_human_rig(arm_obj: Optional[bpy.types.Object]) -> bool:
-    """Return True if ``arm_obj`` is a generated Rigify Human (biped) rig."""
-    if not is_rigify_rig(arm_obj):
-        return False
-    pbs = arm_obj.pose.bones
-    required = (
-        "root",
-        "torso",
-        "hips",
-        "chest",
-        "foot_ik.L",
-        "foot_ik.R",
-        "thigh_parent.L",
-        "thigh_parent.R",
-    )
-    return all(name in pbs for name in required)
+    """Return True if ``arm_obj`` is a generated Rigify biped (2-leg) rig."""
+    from . import rigify_custom
+
+    prof = rigify_custom.inspect_rigify_profile(arm_obj)
+    return bool(prof is not None and prof.is_biped)
 
 
 def is_rigify_metarig(arm_obj: Optional[bpy.types.Object]) -> bool:
@@ -168,8 +155,16 @@ def normalize_foot_control(
     arm_obj: bpy.types.Object,
     pb: bpy.types.PoseBone,
 ) -> bpy.types.PoseBone:
-    """Promote child/rocker sub-controls (e.g. ``foot_heel_ik.L``, ``foot_spin_ik.L``) to master foot IK."""
+    """Promote child/rocker sub-controls (e.g. ``foot_heel_ik.L``, custom ``boot_heel_ik.L``) to master foot IK."""
     pbs = arm_obj.pose.bones
+    from . import rigify_custom
+
+    prof = rigify_custom.inspect_rigify_profile(arm_obj)
+    if prof is not None:
+        mapped = prof.subcontrol_to_end_ik.get(pb.name)
+        if mapped and mapped in pbs:
+            return pbs[mapped]
+
     for prefix in ("foot_heel_ik.", "foot_spin_ik.", "toe_ik.", "foot_fk.", "toe_fk."):
         if pb.name.startswith(prefix):
             suffix = pb.name[len(prefix) :]
@@ -368,6 +363,30 @@ def detect_forward_axis_armature(
             if d_xy.length > 1e-4:
                 score += d_xy.normalized() * 1.5
 
+    # 3b. Rigify heel->foot_ik and foot_ik->toe_ik directional votes
+    try:
+        from . import rigify_custom
+
+        prof = rigify_custom.inspect_rigify_profile(arm_obj)
+        if prof is not None and prof.leg_limbs:
+            db = arm_obj.data.bones
+            for leg in prof.leg_limbs:
+                end_b = db.get(leg.end_ik)
+                if end_b is None:
+                    continue
+                if leg.heel_ctrl and leg.heel_ctrl in db:
+                    dv = end_b.head_local - db[leg.heel_ctrl].head_local
+                    dv_xy = Vector((dv.x, dv.y, 0.0))
+                    if dv_xy.length > 1e-4:
+                        score += dv_xy.normalized() * 2.5
+                if leg.toe_ik and leg.toe_ik in db:
+                    dv = db[leg.toe_ik].tail_local - end_b.head_local
+                    dv_xy = Vector((dv.x, dv.y, 0.0))
+                    if dv_xy.length > 1e-4:
+                        score += dv_xy.normalized() * 2.0
+    except Exception:
+        pass
+
     # Snap to nearest cardinal Armature XY axis if clear, else default -Y
     if score.length < 0.1:
         res = Vector((0.0, -1.0, 0.0))
@@ -441,14 +460,21 @@ def classify_pose_selection(
 
     # On Rigify rigs, if the user picked torso/hips alongside IK feet, promote to master 'root'
     # so root-parented IK feet, poles, and constraints travel cohesively.
-    if (
-        is_rigify_rig(arm_obj)
-        and root_pb is not None
-        and root_pb.name in ("torso", "hips")
-        and "root" in arm_obj.pose.bones
-    ):
-        root_pb = arm_obj.pose.bones["root"]
-        excluded_from_feet.add(root_pb)
+    if is_rigify_rig(arm_obj) and root_pb is not None:
+        from . import rigify_custom
+
+        prof = rigify_custom.inspect_rigify_profile(arm_obj)
+        if (
+            prof is not None
+            and root_pb.name in (prof.torso, prof.hips)
+            and prof.root
+            and prof.root in arm_obj.pose.bones
+        ):
+            root_pb = arm_obj.pose.bones[prof.root]
+            excluded_from_feet.add(root_pb)
+        elif root_pb.name in ("torso", "hips") and "root" in arm_obj.pose.bones:
+            root_pb = arm_obj.pose.bones["root"]
+            excluded_from_feet.add(root_pb)
 
     raw_feet = [pb for pb in unique_sel if pb not in excluded_from_feet]
     if not raw_feet:
@@ -476,35 +502,31 @@ def auto_detect_rig_controls(arm_obj: bpy.types.Object) -> dict:
     if not bones:
         return {"root": None, "pelvis": None, "feet": [], "poles": [], "ik_chains": {}}
 
-    # Fast deterministic path for generated Rigify Human rigs
-    if is_rigify_human_rig(arm_obj):
+    # Universal deterministic path for ANY generated Rigify rig (custom biped, dwarf, wolf, cat, horse, bird)
+    from . import rigify_custom
+
+    prof = rigify_custom.inspect_rigify_profile(arm_obj)
+    if prof is not None and prof.root and prof.leg_limbs:
         pbs = arm_obj.pose.bones
-        root_pb = pbs["root"]
-        pelvis_pb = pbs["torso"]
-        feet = [pbs["foot_ik.L"], pbs["foot_ik.R"]]
-        poles = [
-            pb
-            for pb in (pbs.get("thigh_ik_target.L"), pbs.get("thigh_ik_target.R"))
-            if pb is not None
-        ]
+        root_pb = pbs.get(prof.root)
+        pelvis_pb = pbs.get(prof.torso) if prof.torso else None
+        feet = [pbs[l.end_ik] for l in prof.leg_limbs if l.end_ik in pbs]
+        poles = [pbs[l.pole_ctrl] for l in prof.leg_limbs if l.pole_ctrl and l.pole_ctrl in pbs]
         ik_chains = {}
-        for side in ("L", "R"):
-            chain = [
-                pbs[n]
-                for n in (f"MCH-shin_ik.{side}", f"thigh_ik.{side}")
-                if n in pbs
-            ]
+        for l in prof.leg_limbs:
+            chain = [pbs[n] for n in l.ik_bones[:2] if n in pbs]
             if chain:
-                ik_chains[f"foot_ik.{side}"] = chain
-        fwd = detect_forward_axis_armature(arm_obj, root_pb, feet, "AUTO")
-        feet = sort_feet_by_layout(arm_obj, feet, fwd)
-        return {
-            "root": root_pb,
-            "pelvis": pelvis_pb,
-            "feet": feet,
-            "poles": poles,
-            "ik_chains": ik_chains,
-        }
+                ik_chains[l.end_ik] = chain
+        if root_pb is not None and feet:
+            fwd = detect_forward_axis_armature(arm_obj, root_pb, feet, "AUTO")
+            feet = sort_feet_by_layout(arm_obj, feet, fwd)
+            return {
+                "root": root_pb,
+                "pelvis": pelvis_pb,
+                "feet": feet,
+                "poles": poles,
+                "ik_chains": ik_chains,
+            }
 
     z_vals = [b.head_local.z for b in bones] + [b.tail_local.z for b in bones]
     z_min = min(z_vals)

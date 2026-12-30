@@ -19,7 +19,9 @@ from . import (
     procedural_gait,
     properties,
     rig_analyzer,
+    rigify_custom,
     rigify_human,
+    rigify_retarget,
 )
 
 
@@ -191,7 +193,10 @@ class FOOTWORK_OT_quick_walk_path(bpy.types.Operator):
                 _populate_feet_collection(setup, det["feet"])
 
             if rig_analyzer.is_rigify_rig(arm_obj) and not setup.pelvis_bone:
-                if "torso" in arm_obj.pose.bones:
+                prof = rigify_custom.inspect_rigify_profile(arm_obj)
+                if prof is not None and prof.torso and prof.torso in arm_obj.pose.bones:
+                    setup.pelvis_bone = prof.torso
+                elif "torso" in arm_obj.pose.bones:
                     setup.pelvis_bone = "torso"
 
             if is_new_setup:
@@ -688,6 +693,7 @@ class FOOTWORK_OT_create_demo_rig(bpy.types.Operator):
         name="Rig Type",
         items=[
             ("RIGIFY_HUMAN", "Rigify Human", "Generated Blender Rigify Human rig"),
+            ("RIGIFY_QUAD", "Rigify Wolf (Quad)", "Generated Blender Rigify Wolf quadruped rig"),
             ("BIPED", "Demo Biped", "Lightweight two-legged IK rig"),
             ("QUADRUPED", "Demo Horse", "Four-legged quadruped IK rig"),
         ],
@@ -700,6 +706,12 @@ class FOOTWORK_OT_create_demo_rig(bpy.types.Operator):
                 arm_obj = rigify_human.spawn_rigify_human_rig(context)
             except Exception as exc:
                 self.report({"ERROR"}, f"Could not spawn Rigify Human: {exc}")
+                return {"CANCELLED"}
+        elif self.rig_kind == "RIGIFY_QUAD":
+            try:
+                arm_obj = rigify_human.spawn_rigify_quadruped_rig(context)
+            except Exception as exc:
+                self.report({"ERROR"}, f"Could not spawn Rigify Quadruped: {exc}")
                 return {"CANCELLED"}
         else:
             arm_obj = procedural_gait.create_demo_rig(context, rig_kind=self.rig_kind)
@@ -1581,8 +1593,13 @@ class FOOTWORK_OT_apply_style_preset(bpy.types.Operator):
             return {"CANCELLED"}
 
         leg_scale = _compute_rig_leg_scale(setup)
+        was_mocap = (getattr(setup, "mocap_preset", "NONE") != "NONE") or (
+            setup.source_action is not None
+            and setup.source_action.name.startswith(("FW_Mocap_", "FW_Retarget_"))
+        )
         live_handlers.push_suppress()
         try:
+            setup.mocap_preset = "NONE"
             for key, val in preset.items():
                 if key in _LENGTH_SCALED_PRESET_KEYS:
                     setattr(setup, key, float(val) * leg_scale)
@@ -1591,7 +1608,14 @@ class FOOTWORK_OT_apply_style_preset(bpy.types.Operator):
         finally:
             live_handlers.pop_suppress()
 
-        if setup.path_object is not None:
+        if was_mocap:
+            procedural_gait.generate_procedural_walk_action(
+                context.scene, setup.armature_object, setup
+            )
+            footwork_solver.invalidate_rig_cache(setup.armature_object.name)
+            if setup.path_object is not None:
+                live_handlers._solve_under_lock(context.scene, setup, regen_gait=False)
+        elif setup.path_object is not None:
             live_handlers._solve_under_lock(context.scene, setup, regen_gait=True)
         else:
             procedural_gait.generate_procedural_walk_action(
@@ -1619,8 +1643,13 @@ class FOOTWORK_OT_reset_gait_defaults(bpy.types.Operator):
         if setup is None or setup.armature_object is None:
             return {"CANCELLED"}
 
+        was_mocap = (getattr(setup, "mocap_preset", "NONE") != "NONE") or (
+            setup.source_action is not None
+            and setup.source_action.name.startswith(("FW_Mocap_", "FW_Retarget_"))
+        )
         live_handlers.push_suppress()
         try:
+            setup.mocap_preset = "NONE"
             setup.gait_preset = "AUTO"
             setup.cycle_frames = 24
             setup.stride_length = 0.70
@@ -1643,7 +1672,14 @@ class FOOTWORK_OT_reset_gait_defaults(bpy.types.Operator):
         finally:
             live_handlers.pop_suppress()
 
-        if setup.path_object is not None:
+        if was_mocap:
+            procedural_gait.generate_procedural_walk_action(
+                context.scene, setup.armature_object, setup
+            )
+            footwork_solver.invalidate_rig_cache(setup.armature_object.name)
+            if setup.path_object is not None:
+                live_handlers._solve_under_lock(context.scene, setup, regen_gait=False)
+        elif setup.path_object is not None:
             live_handlers._solve_under_lock(context.scene, setup, regen_gait=True)
         else:
             procedural_gait.generate_procedural_walk_action(
@@ -2092,6 +2128,271 @@ class FOOTWORK_OT_select_setup_target(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class FOOTWORK_OT_apply_mocap_preset(bpy.types.Operator):
+    """Apply a bundled B_retarget_rigify walk mocap clip (auto-scaled, stabilized, IK-snapped)"""
+
+    bl_idname = "footwork.apply_mocap_preset"
+    bl_label = "Apply Mocap Walk Clip"
+    bl_options = {"REGISTER", "UNDO"}
+
+    preset: bpy.props.EnumProperty(
+        name="Mocap Clip",
+        items=rigify_retarget.MOCAP_PRESET_ITEMS,
+        default="STANDARD_WALK",
+    )
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        scene = context.scene
+        setup = properties.get_active_setup(scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+        arm_obj = setup.armature_object
+
+        prev_solving = live_handlers._IS_SOLVING
+        live_handlers._IS_SOLVING = True
+        live_handlers.push_suppress()
+        try:
+            setup.mocap_preset = self.preset
+            if self.preset == "NONE":
+                act = procedural_gait.generate_procedural_walk_action(scene, arm_obj, setup)
+                footwork_solver.invalidate_rig_cache(arm_obj.name)
+                if setup.path_object is not None:
+                    footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
+                    live_handlers.record_setup_signatures(setup, scene=scene)
+            else:
+                act = rigify_retarget.generate_mocap_preset_action(scene, arm_obj, setup, self.preset)
+                footwork_solver.invalidate_rig_cache(arm_obj.name)
+                if setup.path_object is not None:
+                    footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=True)
+                    live_handlers.record_setup_signatures(setup, scene=scene)
+            setup.status_message = f"Loaded mocap '{act.name}'"
+        except Exception as exc:
+            self.report({"ERROR"}, f"Mocap clip failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            live_handlers.pop_suppress()
+            live_handlers._IS_SOLVING = prev_solving
+
+        live_handlers.tag_redraw_all_views()
+        self.report({"INFO"}, setup.status_message)
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_convert_retargeted_action(bpy.types.Operator):
+    """Convert raw FK-leg or root-motion Rigify walk action to in-place IK legs for zero-slide paths"""
+
+    bl_idname = "footwork.convert_retargeted_action"
+    bl_label = "Convert FK / Root-Motion Walk"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None:
+            return False
+        if not rig_analyzer.is_rigify_rig(setup.armature_object):
+            return False
+        src = setup.source_action or (
+            setup.armature_object.animation_data.action
+            if setup.armature_object.animation_data is not None
+            else None
+        )
+        return src is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        scene = context.scene
+        setup = properties.get_active_setup(scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+        arm_obj = setup.armature_object
+        src = setup.source_action or (
+            arm_obj.animation_data.action if arm_obj.animation_data is not None else None
+        )
+        if src is None:
+            self.report({"ERROR"}, "No source Action assigned or active on rig.")
+            return {"CANCELLED"}
+
+        prev_solving = live_handlers._IS_SOLVING
+        live_handlers._IS_SOLVING = True
+        live_handlers.push_suppress()
+        try:
+            converted = rigify_retarget.convert_retargeted_action_for_rig(
+                scene, arm_obj, setup, src
+            )
+            setup.mocap_preset = "NONE"
+            setup.source_action = converted
+            footwork_solver.invalidate_rig_cache(arm_obj.name)
+            if setup.path_object is not None:
+                footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=True)
+                live_handlers.record_setup_signatures(setup, scene=scene)
+            setup.status_message = f"Converted '{converted.name}' to in-place IK"
+        except Exception as exc:
+            self.report({"ERROR"}, f"Action conversion failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            live_handlers.pop_suppress()
+            live_handlers._IS_SOLVING = prev_solving
+
+        live_handlers.tag_redraw_all_views()
+        self.report({"INFO"}, setup.status_message)
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_import_blend_walk_action(bpy.types.Operator):
+    """Import a walk Action from an external .blend file (auto-converts Rigify FK/root-motion)"""
+
+    bl_idname = "footwork.import_blend_walk_action"
+    bl_label = "Import .blend Walk Action"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filepath: bpy.props.StringProperty(
+        name="Blend File",
+        subtype="FILE_PATH",
+        default="",
+    )
+    filter_glob: bpy.props.StringProperty(
+        default="*.blend",
+        options={"HIDDEN"},
+    )
+    action_name: bpy.props.StringProperty(
+        name="Action Name",
+        description="Optional specific Action name to import from the .blend file",
+        default="",
+    )
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
+        if self.filepath:
+            return self.execute(context)
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        import os
+
+        scene = context.scene
+        setup = properties.get_active_setup(scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+        arm_obj = setup.armature_object
+        abs_path = bpy.path.abspath(self.filepath)
+        if not abs_path or not os.path.isfile(abs_path):
+            self.report({"ERROR"}, f"Blend file not found: {self.filepath}")
+            return {"CANCELLED"}
+
+        loaded_actions: list[bpy.types.Action] = []
+        try:
+            with bpy.data.libraries.load(abs_path, link=False) as (data_from, data_to):
+                avail = list(data_from.actions)
+                if not avail:
+                    self.report({"ERROR"}, "No Actions found inside selected .blend file.")
+                    return {"CANCELLED"}
+                if self.action_name and self.action_name in avail:
+                    data_to.actions = [self.action_name]
+                else:
+                    data_to.actions = [avail[0]]
+            loaded_actions = [a for a in data_to.actions if a is not None]
+        except Exception as exc:
+            self.report({"ERROR"}, f"Failed to read .blend file: {exc}")
+            return {"CANCELLED"}
+
+        if not loaded_actions:
+            self.report({"ERROR"}, "Could not load Action from .blend file.")
+            return {"CANCELLED"}
+
+        src_act = loaded_actions[0]
+        src_act.use_fake_user = True
+        prev_solving = live_handlers._IS_SOLVING
+        live_handlers._IS_SOLVING = True
+        live_handlers.push_suppress()
+        try:
+            prof = rigify_custom.inspect_rigify_profile(arm_obj)
+            src_slot = compat.find_object_slot(src_act, arm_obj)
+            final_act = src_act
+            if prof is not None and rigify_retarget.needs_rigify_mocap_conversion(
+                arm_obj, prof, src_act, src_slot
+            ):
+                final_act = rigify_retarget.convert_retargeted_action_for_rig(
+                    scene, arm_obj, setup, src_act
+                )
+            setup.mocap_preset = "NONE"
+            setup.source_action = final_act
+            footwork_solver.invalidate_rig_cache(arm_obj.name)
+            if setup.path_object is not None:
+                footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=True)
+                live_handlers.record_setup_signatures(setup, scene=scene)
+            setup.status_message = f"Imported '{final_act.name}'"
+        except Exception as exc:
+            self.report({"ERROR"}, f"Import walk failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            live_handlers.pop_suppress()
+            live_handlers._IS_SOLVING = prev_solving
+
+        live_handlers.tag_redraw_all_views()
+        self.report({"INFO"}, setup.status_message)
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_retarget_to_rigify(bpy.types.Operator):
+    """Retarget an external animated armature (Mixamo T-Pose, UE, Unity, BVH, VRM) onto this Custom Rigify rig"""
+
+    bl_idname = "footwork.retarget_to_rigify"
+    bl_label = "Retarget Armature to Rigify"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None:
+            return False
+        if setup.retarget_source_armature is None or setup.retarget_source_armature == setup.armature_object:
+            return False
+        return rig_analyzer.is_rigify_human_rig(setup.armature_object)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        scene = context.scene
+        setup = properties.get_active_setup(scene)
+        if setup is None or setup.armature_object is None or setup.retarget_source_armature is None:
+            return {"CANCELLED"}
+        prev_solving = live_handlers._IS_SOLVING
+        live_handlers._IS_SOLVING = True
+        live_handlers.push_suppress()
+        try:
+            out_act = rigify_retarget.retarget_external_armature_to_rigify(
+                scene,
+                setup.retarget_source_armature,
+                setup.armature_object,
+                setup,
+            )
+            setup.mocap_preset = "NONE"
+            setup.source_action = out_act
+            footwork_solver.invalidate_rig_cache(setup.armature_object.name)
+            if setup.path_object is not None:
+                footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=True)
+                live_handlers.record_setup_signatures(setup, scene=scene)
+            setup.status_message = f"Retargeted '{out_act.name}'"
+        except Exception as exc:
+            self.report({"ERROR"}, f"Retarget failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            live_handlers.pop_suppress()
+            live_handlers._IS_SOLVING = prev_solving
+
+        live_handlers.tag_redraw_all_views()
+        self.report({"INFO"}, setup.status_message)
+        return {"FINISHED"}
+
+
 CLASSES = (
     FOOTWORK_OT_quick_walk_path,
     FOOTWORK_OT_assign_from_selection,
@@ -2123,5 +2424,9 @@ CLASSES = (
     FOOTWORK_OT_fit_timeline_to_path,
     FOOTWORK_OT_remove_setup,
     FOOTWORK_OT_select_setup_target,
+    FOOTWORK_OT_apply_mocap_preset,
+    FOOTWORK_OT_convert_retargeted_action,
+    FOOTWORK_OT_import_blend_walk_action,
+    FOOTWORK_OT_retarget_to_rigify,
     path_draw.FOOTWORK_OT_draw_walk_path,
 )

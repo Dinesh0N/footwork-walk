@@ -176,6 +176,44 @@ def _on_sync_crowd_toggled(self, context: bpy.types.Context) -> None:
                 live_handlers.schedule_or_solve_setup(scene, self)
 
 
+def _on_mocap_preset_changed(self, context: bpy.types.Context) -> None:
+    from . import footwork_solver, live_handlers, procedural_gait, rigify_retarget
+
+    if live_handlers.is_solving():
+        return
+    if self.armature_object is None:
+        return
+    scene = context.scene if context is not None else bpy.context.scene
+    if scene is None:
+        return
+    preset = getattr(self, "mocap_preset", "NONE")
+    prev_solving = live_handlers._IS_SOLVING
+    live_handlers._IS_SOLVING = True
+    try:
+        if preset == "NONE":
+            procedural_gait.generate_procedural_walk_action(scene, self.armature_object, self)
+            footwork_solver.invalidate_rig_cache(self.armature_object.name)
+            if self.path_object is not None and self.live_update:
+                footwork_solver.solve_walk_on_path(scene, self, force_reanalyze=False)
+                live_handlers.record_setup_signatures(self, scene=scene)
+        else:
+            rigify_retarget.generate_mocap_preset_action(scene, self.armature_object, self, preset)
+            footwork_solver.invalidate_rig_cache(self.armature_object.name)
+            if self.path_object is not None and self.live_update:
+                footwork_solver.solve_walk_on_path(scene, self, force_reanalyze=True)
+                live_handlers.record_setup_signatures(self, scene=scene)
+    except Exception as exc:
+        self.status_message = f"Mocap load failed: {exc}"
+    finally:
+        live_handlers._IS_SOLVING = prev_solving
+    live_handlers.tag_redraw_all_views()
+
+
+def _on_mocap_option_changed(self, context: bpy.types.Context) -> None:
+    if getattr(self, "mocap_preset", "NONE") != "NONE":
+        _on_mocap_preset_changed(self, context)
+
+
 class FootWorkFootSlot(bpy.types.PropertyGroup):
     """Single foot/hoof/paw IK target bone slot."""
 
@@ -467,6 +505,45 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         description="Set IK_Stretch = 0.0 on Rigify legs to prevent rubber-hose leg stretching",
         default=True,
         update=_on_gait_param_changed,
+    )
+    mocap_preset: bpy.props.EnumProperty(
+        name="Mocap Clip (B_retarget)",
+        description="Bundled B_retarget_rigify walk mocap clip auto-converted to in-place IK legs",
+        items=[
+            ("NONE", "None (Procedural)", "Use procedural gait synthesis or custom Source Walk Action"),
+            ("STANDARD_WALK", "Standard Walk", "B_retarget_rigify: rig_Standard_Walk (29f)"),
+            ("WALKING", "Walking", "B_retarget_rigify: rig_Walking (25f)"),
+            ("WALKING_ALT", "Walking Alt", "B_retarget_rigify: rig_Walking__1_ (22f)"),
+            ("HAPPY_WALK", "Happy Walk", "B_retarget_rigify: rig_Happy_Walk (27f)"),
+            ("BRUTAL_TO_HAPPY", "Brutal to Happy", "B_retarget_rigify: rig_Brutal_To_Happy_Walking (30f)"),
+            ("CATWALK", "Catwalk", "B_retarget_rigify: rig_Catwalk_Walk_Forward_03 (27f)"),
+            ("SWAGGER_WALK", "Swagger Walk", "B_retarget_rigify: rig_Swagger_Walk (68f)"),
+            ("DWARF_WALK", "Dwarf Walk", "B_retarget_rigify: rig_Dwarf_Walk (29f)"),
+            ("DWARF_WALK_ALT", "Dwarf Walk Alt", "B_retarget_rigify: rig_Dwarf_Walk__1_ (27f)"),
+            ("BRIEFCASE_WALK", "Briefcase Walk", "B_retarget_rigify: rig_Walk_With_Briefcase (26f)"),
+            ("WALK_ARC_RIGHT", "Walk Arc Right", "B_retarget_rigify: rig_Walk_Forward_Arc_Right (36f)"),
+            ("WALK_LEFT_TURN", "Walk Left Turn", "B_retarget_rigify: rig_Walking_Left_Turn (29f)"),
+        ],
+        default="NONE",
+        update=_on_mocap_preset_changed,
+    )
+    retarget_source_armature: bpy.props.PointerProperty(
+        name="Source Armature",
+        type=bpy.types.Object,
+        poll=_poll_armature,
+        description="External animated armature (Mixamo, UE, Unity, BVH, VRM, Rigify) to retarget onto this Rigify rig",
+    )
+    retarget_auto_scale: bpy.props.BoolProperty(
+        name="Auto Scale to Rig",
+        description="Scale root/torso motion to match the target Rigify rig's leg length",
+        default=True,
+        update=_on_mocap_option_changed,
+    )
+    retarget_seamless_loop: bpy.props.BoolProperty(
+        name="Seamless Loop Closure",
+        description="Close minor start/end loop gaps without disturbing flat stance Z plateaus",
+        default=True,
+        update=_on_mocap_option_changed,
     )
     arm_swing_amount: bpy.props.FloatProperty(
         name="Arm Swing",
